@@ -19,6 +19,8 @@
 #pragma once
 
 #include <optional>
+#include <algorithm>
+#include <cstring>
 #include <vector>
 #include <VendorVideoAPI.h>
 #include "gralloctypes/Gralloc4.h"
@@ -72,6 +74,7 @@ struct aligned_optional
 		case state::vacant: return std::nullopt;
 		case state::occupied: return std::make_optional(item);
 		}
+		return std::nullopt;
 	}
 };
 
@@ -113,14 +116,16 @@ struct shared_metadata
 
 	shared_metadata(std::string_view in_name)
 	{
-		name.size = std::min(name.capacity(), static_cast<uint32_t>(in_name.size()));
-		std::memcpy(name.data(), in_name.data(), name.size);
+		name.size = static_cast<uint32_t>(std::min<size_t>(name.capacity(), in_name.size()));
+		if (name.size)
+			std::memcpy(name.data(), in_name.data(), name.size);
 	}
 
 	std::string_view get_name() const
 	{
-		return name.size > 0
-		    ? std::string_view(name.data(), name.size)
+		const uint32_t size = name.size;
+		return size > 0 && size <= name.capacity()
+		    ? std::string_view(name.data(), size)
 		    : std::string_view();
 	}
 };

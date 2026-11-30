@@ -155,10 +155,11 @@ android::status_t set_cta861_3(const private_handle_t *hnd, const std::optional<
 void get_smpte2094_40(const private_handle_t *hnd, std::optional<std::vector<uint8_t>> *smpte2094_40)
 {
 	auto *metadata = reinterpret_cast<const shared_metadata *>(METADATA_BASE(hnd));
-	if (metadata->smpte2094_40.size > 0)
+	const uint32_t size = metadata->smpte2094_40.size;
+	if (size > 0 && size <= metadata->smpte2094_40.capacity())
 	{
 		const uint8_t *begin = metadata->smpte2094_40.data();
-		const uint8_t *end = begin + metadata->smpte2094_40.size;
+		const uint8_t *end = begin + size;
 		smpte2094_40->emplace(begin, end);
 	}
 	else
@@ -177,8 +178,9 @@ android::status_t set_smpte2094_40(const private_handle_t *hnd, const std::optio
 		return android::BAD_VALUE;
 	}
 
-	metadata->smpte2094_40.size = (uint32_t) size;
-	std::memcpy(metadata->smpte2094_40.data(), smpte2094_40->data(), size);
+	if (size)
+		std::memcpy(metadata->smpte2094_40.data(), smpte2094_40->data(), size);
+	metadata->smpte2094_40.size = static_cast<uint32_t>(size);
 
 	return android::OK;
 }
