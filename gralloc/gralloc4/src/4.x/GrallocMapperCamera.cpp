@@ -425,6 +425,28 @@ static int get_flexlayout_exynos_formats_only (int base_format, uint64_t usage,
  * @return 0, when the locking is successful;
  *         Appropriate error, otherwise
  */
+static bool flex_plane_starts_in_mapping(const private_handle_t *hnd,
+                                         const android_flex_layout *layout)
+{
+    if (!hnd || !layout || !layout->planes || !layout->num_planes ||
+        layout->num_planes > 4 || hnd->fd_count <= 0 || hnd->fd_count > MAX_PLANES)
+        return false;
+    for (uint32_t p = 0; p < layout->num_planes; ++p) {
+        const uintptr_t address = reinterpret_cast<uintptr_t>(layout->planes[p].top_left);
+        bool mapped = false;
+        for (int i = 0; i < hnd->fd_count; ++i) {
+            const uintptr_t base = static_cast<uintptr_t>(hnd->bases[i]);
+            if (base && address >= base && address - base < hnd->alloc_sizes[i]) {
+                mapped = true;
+                break;
+            }
+        }
+        if (!mapped)
+            return false;
+    }
+    return true;
+}
+
 static int mali_gralloc_lock_flex_async(const buffer_handle_t buffer,
                                  const uint64_t usage, const int l, const int t,
                                  const int w, const  int h,
@@ -489,6 +511,8 @@ static int mali_gralloc_lock_flex_async(const buffer_handle_t buffer,
 			return GRALLOC1_ERROR_UNSUPPORTED;
 		}
 
+		if (!flex_plane_starts_in_mapping(hnd, flex_layout))
+			return -EINVAL;
 		return buffer_sync(hnd, get_tx_direction(usage));
 	}
 
@@ -754,6 +778,8 @@ static int mali_gralloc_lock_flex_async(const buffer_handle_t buffer,
 		return GRALLOC1_ERROR_UNSUPPORTED;
 	}
 
+	if (!flex_plane_starts_in_mapping(hnd, flex_layout))
+		return -EINVAL;
 	return buffer_sync(hnd, get_tx_direction(usage));
 }
 
@@ -819,6 +845,12 @@ Error Mapper::lock(buffer_handle_t bufferHandle, uint64_t usage,
         const IMapper::Rect& accessRegion,
         int acquireFence, void** outData) const
 {
+    if (!outData) {
+        if (acquireFence >= 0)
+            close(acquireFence);
+        return Error::BAD_VALUE;
+    }
+    *outData = nullptr;
     if (acquireFence >= 0) {
         const int fenceStatus = sync_wait(acquireFence, -1);
         close(acquireFence);
@@ -852,6 +884,7 @@ Error Mapper::lock(buffer_handle_t bufferHandle, uint64_t usage,
 		return Error::BAD_VALUE;
 	}
 
+	*outLayout = {};
 	android_flex_layout flex {};
 	int error;
 
