@@ -54,31 +54,15 @@ enum tx_direction get_tx_direction(const uint64_t usage)
 int buffer_sync(private_handle_t * const hnd,
                 const enum tx_direction direction)
 {
-	if (direction != TX_NONE)
-	{
-		const bool read = direction == TX_FROM_DEVICE || direction == TX_BOTH;
-		const bool write = direction == TX_TO_DEVICE || direction == TX_BOTH;
-
+	const bool read = direction == TX_FROM_DEVICE || direction == TX_BOTH;
+	const bool write = direction == TX_TO_DEVICE || direction == TX_BOTH;
 #if defined(GRALLOC_ION_SYNC_ON_LOCK) && GRALLOC_ION_SYNC_ON_LOCK == 1
-		const int status = mali_gralloc_ion_sync_start(hnd, read, write);
-		if (status != 0)
-			return status;
-#endif
-		hnd->cpu_read = read;
-		hnd->cpu_write = write;
-	}
-	else if (hnd->cpu_read || hnd->cpu_write)
-	{
-#if defined(GRALLOC_ION_SYNC_ON_LOCK) && GRALLOC_ION_SYNC_ON_LOCK == 1
-		const int status = mali_gralloc_ion_sync_end(hnd, hnd->cpu_read != 0,
-		                                            hnd->cpu_write != 0);
-		if (status != 0)
-			return status;
-#endif
-		hnd->cpu_read = 0;
-		hnd->cpu_write = 0;
-	}
+	return mali_gralloc_ion_cpu_access(hnd, read, write, direction != TX_NONE);
+#else
+	hnd->cpu_read = read;
+	hnd->cpu_write = write;
 	return 0;
+#endif
 }
 
 

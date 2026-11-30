@@ -353,7 +353,7 @@ struct private_handle_t : public native_handle
 	 */
 	static private_handle_t *clone_from_wire(const native_handle *src)
 	{
-		if (!src)
+		if (validate(src) < 0 || src->numFds < 2)
 			return nullptr;
 
 		private_handle_t *h = static_cast<private_handle_t *>(calloc(1, sizeof(private_handle_t)));
@@ -382,6 +382,14 @@ struct private_handle_t : public native_handle
 		}
 
 		h->rebuild_ext_from_wire();
+		/* Transported addresses, references and ION handles belong to the sender. */
+		memset(h->bases, 0, sizeof(h->bases));
+		memset(h->ion_handles, 0, sizeof(h->ion_handles));
+		h->allocating_pid = -1;
+		h->remote_pid = -1;
+		h->ref_count = 0;
+		h->cpu_read = 0;
+		h->cpu_write = 0;
 		return h;
 	}
 
@@ -402,8 +410,10 @@ struct private_handle_t : public native_handle
 	{
 		const private_handle_t *hnd = (const private_handle_t *)h;
 
-		if (!h || h->version != sizeof(native_handle) || hnd->magic != sMagic ||
-		    h->numFds + h->numInts != (int)PRIVATE_HANDLE_V3_WIRE_INTS)
+		if (!h || h->version != sizeof(native_handle) ||
+		    h->numFds < 1 || h->numFds > 4 ||
+		    h->numInts != (int)PRIVATE_HANDLE_V3_WIRE_INTS - h->numFds ||
+		    hnd->magic != sMagic)
 		{
 			return -EINVAL;
 		}

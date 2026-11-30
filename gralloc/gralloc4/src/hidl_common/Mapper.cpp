@@ -223,8 +223,9 @@ static Error unlockBuffer(buffer_handle_t bufferHandle,
 		return Error::BAD_BUFFER;
 	}
 
-	auto private_handle = private_handle_t::dynamicCast(bufferHandle);
+
 #if 0
+	auto private_handle = private_handle_t::dynamicCast(bufferHandle);
 	if (!private_handle->cpu_write && !private_handle->cpu_read)
 	{
 		MALI_GRALLOC_LOGW("Attempt to call unlock*() on an unlocked buffer (%p)", bufferHandle);
@@ -289,6 +290,8 @@ void importBuffer(const hidl_handle& rawHandle, IMapper::importBuffer_cb hidl_cb
 	                                 MAP_SHARED, private_handle->get_share_attr_fd(), 0);
 	if (private_handle->attr_base == MAP_FAILED)
 	{
+		private_handle->attr_base = nullptr;
+		unregisterBuffer(bufferHandle);
 		native_handle_close(bufferHandle);
 		native_handle_delete(bufferHandle);
 		hidl_cb(Error::NO_RESOURCES, nullptr);
@@ -330,7 +333,7 @@ Error freeBuffer(void* buffer)
 		{
 			MALI_GRALLOC_LOGW("munmap: %s", strerror(errno));
 		}
-		private_handle->attr_base = MAP_FAILED;
+		private_handle->attr_base = nullptr;
 	}
 
 	const Error status = unregisterBuffer(bufferHandle);

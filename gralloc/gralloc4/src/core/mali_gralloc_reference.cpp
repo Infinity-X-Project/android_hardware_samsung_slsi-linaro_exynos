@@ -49,10 +49,17 @@ int mali_gralloc_reference_retain(buffer_handle_t handle)
 		hnd->ref_count = 1;
 	}
 
-	int retval= mali_gralloc_ion_map(hnd);
-
-	/* Import ION handle to let ION driver know who's using the buffer */
-	import_exynos_ion_handles(hnd);
+	int retval = mali_gralloc_ion_map(hnd);
+	if (retval != 0)
+	{
+		hnd->remote_pid = -1;
+		hnd->ref_count = 0;
+	}
+	else
+	{
+		/* ION handle accounting is optional for DMA-BUF access. */
+		import_exynos_ion_handles(hnd);
+	}
 
 	pthread_mutex_unlock(&s_map_lock);
 

@@ -28,6 +28,10 @@
 
 #include <linux/dma-buf.h>
 #include <vector>
+#include <climits>
+#include <map>
+#include <memory>
+#include <mutex>
 #include <sys/ioctl.h>
 
 #include <hardware/hardware.h>
@@ -361,8 +365,137 @@ int mali_gralloc_ion_sync_end(const private_handle_t * const hnd,
 }
 
 
+/* CPU-access accounting is local to an imported handle, never serialized on the wire. */
+struct CpuAccessState
+{
+	std::mutex lock;
+	unsigned int planes = 0;
+	int direction = 0;
+	unsigned int readers = 0;
+	bool active = false;
+};
+
+/* Mapper clients may release handles from static destructors. */
+static std::mutex &cpu_access_registry_lock = *new std::mutex;
+static auto &cpu_access_registry =
+	*new std::map<const private_handle_t *, std::shared_ptr<CpuAccessState>>;
+
+static std::shared_ptr<CpuAccessState> get_cpu_access(const private_handle_t *hnd)
+{
+	std::lock_guard<std::mutex> guard(cpu_access_registry_lock);
+	auto &state = cpu_access_registry[hnd];
+	if (!state)
+		state = std::make_shared<CpuAccessState>();
+	return state;
+}
+
+static int finish_cpu_access(private_handle_t *hnd, CpuAccessState &state, int client)
+{
+	int first_error = 0;
+	for (int i = 0; i < hnd->fd_count; ++i)
+	{
+		const unsigned int bit = 1U << i;
+		if (!(state.planes & bit))
+			continue;
+		const int ret = exynos_ion_sync_end(client, hnd->fds[i], state.direction);
+		if (ret == 0)
+			state.planes &= ~bit;
+		else if (!first_error)
+			first_error = ret < 0 ? ret : -EIO;
+	}
+	if (!state.planes)
+	{
+		state.active = false;
+		state.readers = 0;
+		state.direction = 0;
+		hnd->cpu_read = 0;
+		hnd->cpu_write = 0;
+	}
+	return first_error;
+}
+
+int mali_gralloc_ion_cpu_access(private_handle_t *hnd, bool read, bool write, bool start)
+{
+	if (!hnd || hnd->fd_count <= 0 || hnd->fd_count > MAX_PLANES)
+		return -EINVAL;
+	for (int i = 0; i < hnd->fd_count; ++i)
+		if (hnd->fds[i] < 0)
+			return -EINVAL;
+	auto state = get_cpu_access(hnd);
+	std::lock_guard<std::mutex> guard(state->lock);
+	const int direction = (read ? ION_SYNC_READ : 0) | (write ? ION_SYNC_WRITE : 0);
+	if (start && state->active)
+	{
+		if (state->direction != ION_SYNC_READ || direction != ION_SYNC_READ ||
+		    state->readers == UINT_MAX || state->readers == 0)
+			return -EBUSY;
+		++state->readers;
+		return 0;
+	}
+	if (!start && state->readers > 1)
+	{
+		--state->readers;
+		return 0;
+	}
+	if (!start && !state->planes)
+		return 0;
+	if (start && !direction)
+		return -EINVAL;
+	ion_device *dev = ion_device::get();
+	if (!dev)
+		return -ENODEV;
+	if (state->planes)
+	{
+		state->active = false;
+		state->readers = 0;
+		const int ret = finish_cpu_access(hnd, *state, dev->client());
+		if (ret || !start)
+			return ret;
+	}
+	if (!start)
+		return 0;
+	state->direction = direction;
+	for (int i = 0; i < hnd->fd_count; ++i)
+	{
+		const int ret = exynos_ion_sync_start(dev->client(), hnd->fds[i], direction);
+		if (ret)
+		{
+			if (finish_cpu_access(hnd, *state, dev->client()))
+				MALI_GRALLOC_LOGE("CPU access rollback incomplete for %p", hnd);
+			return ret < 0 ? ret : -EIO;
+		}
+		state->planes |= 1U << i;
+	}
+	state->active = true;
+	state->readers = direction == ION_SYNC_READ ? 1 : 0;
+	hnd->cpu_read = read;
+	hnd->cpu_write = write;
+	return 0;
+}
+
+static void forget_cpu_access(private_handle_t *hnd)
+{
+	std::shared_ptr<CpuAccessState> state;
+	{
+		std::lock_guard<std::mutex> guard(cpu_access_registry_lock);
+		auto it = cpu_access_registry.find(hnd);
+		if (it == cpu_access_registry.end())
+			return;
+		state = it->second;
+		cpu_access_registry.erase(it);
+	}
+	std::lock_guard<std::mutex> guard(state->lock);
+	if (state->planes)
+	{
+		ion_device *dev = ion_device::get();
+		if (!dev || finish_cpu_access(hnd, *state, dev->client()))
+			MALI_GRALLOC_LOGE("CPU access cleanup incomplete for %p", hnd);
+	}
+}
+
 void mali_gralloc_ion_free(private_handle_t * const hnd)
 {
+	forget_cpu_access(hnd);
 	for (int i = 0; i < hnd->fd_count; i++)
 	{
 		void* mapped_addr = reinterpret_cast<void*>(hnd->bases[i]);
@@ -680,6 +813,11 @@ int mali_gralloc_ion_allocate(const gralloc_buffer_descriptor_t *descriptors,
 
 int mali_gralloc_ion_map(private_handle_t *hnd)
 {
+	if (!hnd || hnd->fd_count <= 0 || hnd->fd_count > MAX_PLANES)
+		return -EINVAL;
+	for (int i = 0; i < hnd->fd_count; ++i)
+		if (hnd->fds[i] < 0 || !hnd->alloc_sizes[i] || hnd->alloc_sizes[i] > SIZE_MAX)
+			return -EINVAL;
 	uint64_t usage = hnd->producer_usage | hnd->consumer_usage;
 
 	/* Do not allow cpu access to secure buffers */
@@ -738,6 +876,8 @@ int import_exynos_ion_handles(private_handle_t *hnd)
 {
 	int retval = -1;
 	ion_device *dev = ion_device::get();
+	if (!dev)
+		return -ENODEV;
 	int attr_fd = hnd->get_share_attr_fd();
 
 	for (int idx = 0; idx < hnd->fd_count; idx++)
@@ -780,6 +920,8 @@ error:
 void free_exynos_ion_handles(private_handle_t *hnd)
 {
 	ion_device *dev = ion_device::get();
+	if (!dev)
+		return;
 
 	for (int idx = 0; idx < hnd->fd_count; idx++)
 	{
@@ -816,6 +958,7 @@ void free_exynos_ion_handles(private_handle_t *hnd)
 
 void mali_gralloc_ion_unmap(private_handle_t *hnd)
 {
+	forget_cpu_access(hnd);
 	for (int i = 0; i < hnd->fd_count; i++)
 	{
 		int err = 0;
