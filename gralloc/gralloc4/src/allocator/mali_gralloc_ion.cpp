@@ -473,6 +473,20 @@ int mali_gralloc_ion_cpu_access(private_handle_t *hnd, bool read, bool write, bo
 	return 0;
 }
 
+bool mali_gralloc_ion_cpu_access_active(const private_handle_t *hnd)
+{
+	std::shared_ptr<CpuAccessState> state;
+	{
+		std::lock_guard<std::mutex> guard(cpu_access_registry_lock);
+		auto it = cpu_access_registry.find(hnd);
+		if (it == cpu_access_registry.end())
+			return false;
+		state = it->second;
+	}
+	std::lock_guard<std::mutex> guard(state->lock);
+	return state->active;
+}
+
 static void forget_cpu_access(private_handle_t *hnd)
 {
 	std::shared_ptr<CpuAccessState> state;

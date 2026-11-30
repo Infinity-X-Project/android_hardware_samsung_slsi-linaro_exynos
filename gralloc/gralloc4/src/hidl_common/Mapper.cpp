@@ -325,7 +325,7 @@ Error freeBuffer(void* buffer)
 		if (private_handle_t::validate(handle) < 0)
 			return false;
 		auto hnd = static_cast<const private_handle_t *>(handle);
-		return !hnd->cpu_read && !hnd->cpu_write;
+		return !mali_gralloc_ion_cpu_access_active(hnd);
 	});
 	if (!bufferHandle)
 	{
