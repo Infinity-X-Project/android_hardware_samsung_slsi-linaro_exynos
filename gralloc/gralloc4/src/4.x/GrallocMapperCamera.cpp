@@ -116,7 +116,7 @@ static int get_flexlayout_exynos_formats_only (int base_format, uint64_t usage,
 {
 	size_t uOffset;
 	size_t vOffset;
-	android_ycbcr ycbcr;
+	android_ycbcr ycbcr {};
 
 	switch (base_format)
 	{
@@ -441,6 +441,8 @@ static int mali_gralloc_lock_flex_async(const buffer_handle_t buffer,
 		return -EINVAL;
 	}
 
+	if (!flex_layout || !flex_layout->planes || private_handle_t::validate(buffer) < 0)
+		return -EINVAL;
 	private_handle_t * const hnd = (private_handle_t *)buffer;
 	const uint32_t base_format = hnd->alloc_format & MALI_GRALLOC_INTFMT_FMT_MASK;
 
@@ -479,6 +481,8 @@ static int mali_gralloc_lock_flex_async(const buffer_handle_t buffer,
 
 	if (is_exynos_format((uint32_t)base_format))
 	{
+		if (flex_layout->num_planes < 3)
+			return -EINVAL;
 		if (get_flexlayout_exynos_formats_only(base_format, usage, hnd, flex_layout) < 0)
 		{
 			MALI_GRALLOC_LOGE("Can't lock buffer %p: format %" PRIx64 " not handled", hnd, hnd->alloc_format);
@@ -488,7 +492,10 @@ static int mali_gralloc_lock_flex_async(const buffer_handle_t buffer,
 		return buffer_sync(hnd, get_tx_direction(usage));
 	}
 
-	flex_layout->num_planes = formats[format_idx].total_components();
+	const uint32_t components = formats[format_idx].total_components();
+	if (!components || components > flex_layout->num_planes)
+		return -EINVAL;
+	flex_layout->num_planes = components;
 	switch (base_format)
 	{
 	case MALI_GRALLOC_FORMAT_INTERNAL_Y8:
@@ -779,7 +786,7 @@ static bool toYCbCrLayout(const android_flex_layout& flex, YCbCrLayout* outLayou
             }
         }
 
-        if (!plane.v_increment) {
+        if (!plane.top_left || plane.v_increment <= 0) {
             return false;
         }
     }
