@@ -112,7 +112,9 @@ static Error unregisterBuffer(buffer_handle_t bufferHandle)
 static bool getFenceFd(const hidl_handle& fenceHandle, int* outFenceFd)
 {
 	auto const handle = fenceHandle.getNativeHandle();
-	if (handle && handle->numFds > 1)
+	if (handle && (handle->numFds < 0 || handle->numFds > 1 ||
+	               handle->numInts != 0 ||
+	               (handle->numFds == 1 && handle->data[0] < 0)))
 	{
 		MALI_GRALLOC_LOGE("Invalid fence handle with %d fds", handle->numFds);
 		return false;

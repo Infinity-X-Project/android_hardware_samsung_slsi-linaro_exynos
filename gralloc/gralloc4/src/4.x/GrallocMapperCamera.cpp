@@ -39,6 +39,9 @@ int mali_gralloc_get_num_flex_planes(const buffer_handle_t buffer,
                                      uint32_t * const num_planes)
 {
 
+	if (!num_planes || private_handle_t::validate(buffer) < 0)
+		return -EINVAL;
+
 	private_handle_t *hnd = (private_handle_t *)buffer;
 	const uint32_t base_format = hnd->alloc_format & MALI_GRALLOC_INTFMT_FMT_MASK;
 
@@ -836,6 +839,12 @@ Error Mapper::lock(buffer_handle_t bufferHandle, uint64_t usage,
         const IMapper::Rect& accessRegion,
         int acquireFence, YCbCrLayout* outLayout) const
 {
+	if (!outLayout) {
+		if (acquireFence >= 0)
+			close(acquireFence);
+		return Error::BAD_VALUE;
+	}
+
 	android_flex_layout flex {};
 	int error;
 
