@@ -321,7 +321,12 @@ void importBuffer(const hidl_handle& rawHandle, IMapper::importBuffer_cb hidl_cb
 
 Error freeBuffer(void* buffer)
 {
-	native_handle_t * const bufferHandle = gRegisteredHandles->remove(buffer);
+	native_handle_t * const bufferHandle = gRegisteredHandles->remove(buffer, [](buffer_handle_t handle) {
+		if (private_handle_t::validate(handle) < 0)
+			return false;
+		auto hnd = static_cast<const private_handle_t *>(handle);
+		return !hnd->cpu_read && !hnd->cpu_write;
+	});
 	if (!bufferHandle)
 	{
 		MALI_GRALLOC_LOGE("Invalid buffer handle %p to freeBuffer", buffer);
@@ -353,7 +358,8 @@ Error freeBuffer(void* buffer)
 void lock(void* buffer, uint64_t cpuUsage, const IMapper::Rect& accessRegion,
           const hidl_handle& acquireFence, IMapper::lock_cb hidl_cb)
 {
-	buffer_handle_t bufferHandle = gRegisteredHandles->get(buffer);
+	auto lease = gRegisteredHandles->get(buffer);
+	buffer_handle_t bufferHandle = lease.get();
 	if (!bufferHandle || private_handle_t::validate(bufferHandle) < 0)
 	{
 		MALI_GRALLOC_LOGE("Buffer to lock: %p is not valid", buffer);
@@ -376,7 +382,8 @@ void lock(void* buffer, uint64_t cpuUsage, const IMapper::Rect& accessRegion,
 
 void unlock(void* buffer, IMapper::unlock_cb hidl_cb)
 {
-	buffer_handle_t bufferHandle = gRegisteredHandles->get(buffer);
+	auto lease = gRegisteredHandles->get(buffer);
+	buffer_handle_t bufferHandle = lease.get();
 	if (!bufferHandle)
 	{
 		MALI_GRALLOC_LOGE("Buffer to unlock: %p has not been registered with Gralloc", buffer);
@@ -407,7 +414,8 @@ Error validateBufferSize(void* buffer,
                          uint32_t in_stride)
 {
 	/* The buffer must have been allocated by Gralloc */
-	buffer_handle_t bufferHandle = gRegisteredHandles->get(buffer);
+	auto lease = gRegisteredHandles->get(buffer);
+	buffer_handle_t bufferHandle = lease.get();
 	if (!bufferHandle)
 	{
 		MALI_GRALLOC_LOGE("Buffer: %p has not been registered with Gralloc", buffer);
@@ -525,7 +533,8 @@ Error validateBufferSize(void* buffer,
 void getTransportSize(void* buffer, IMapper::getTransportSize_cb hidl_cb)
 {
 	/* The buffer must have been allocated by Gralloc */
-	buffer_handle_t bufferHandle = gRegisteredHandles->get(buffer);
+	auto lease = gRegisteredHandles->get(buffer);
+	buffer_handle_t bufferHandle = lease.get();
 	if (!bufferHandle)
 	{
 		MALI_GRALLOC_LOGE("Buffer %p is not registered with Gralloc", bufferHandle);
@@ -568,7 +577,8 @@ void isSupported(const IMapper::BufferDescriptorInfo& description, IMapper::isSu
 
 void flushLockedBuffer(void *buffer, IMapper::flushLockedBuffer_cb hidl_cb)
 {
-	buffer_handle_t handle = gRegisteredHandles->get(buffer);
+	auto lease = gRegisteredHandles->get(buffer);
+	buffer_handle_t handle = lease.get();
 	if (private_handle_t::validate(handle) < 0)
 	{
 		MALI_GRALLOC_LOGE("Bandle: %p is corrupted", handle);
@@ -590,7 +600,8 @@ void flushLockedBuffer(void *buffer, IMapper::flushLockedBuffer_cb hidl_cb)
 
 Error rereadLockedBuffer(void *buffer)
 {
-	buffer_handle_t handle = gRegisteredHandles->get(buffer);
+	auto lease = gRegisteredHandles->get(buffer);
+	buffer_handle_t handle = lease.get();
 	if (private_handle_t::validate(handle) < 0)
 	{
 		MALI_GRALLOC_LOGE("Buffer: %p is corrupted", handle);
@@ -611,7 +622,8 @@ Error rereadLockedBuffer(void *buffer)
 void get(void *buffer, const IMapper::MetadataType &metadataType, IMapper::get_cb hidl_cb)
 {
 	/* The buffer must have been allocated by Gralloc */
-	const private_handle_t *handle = static_cast<const private_handle_t *>(gRegisteredHandles->get(buffer));
+	auto lease = gRegisteredHandles->get(buffer);
+	const private_handle_t *handle = static_cast<const private_handle_t *>(lease.get());
 	if (handle == nullptr)
 	{
 		MALI_GRALLOC_LOGE("Buffer: %p has not been registered with Gralloc", buffer);
@@ -624,7 +636,8 @@ void get(void *buffer, const IMapper::MetadataType &metadataType, IMapper::get_c
 Error set(void *buffer, const IMapper::MetadataType &metadataType, const hidl_vec<uint8_t> &metadata)
 {
 	/* The buffer must have been allocated by Gralloc */
-	const private_handle_t *handle = static_cast<const private_handle_t *>(gRegisteredHandles->get(buffer));
+	auto lease = gRegisteredHandles->get(buffer);
+	const private_handle_t *handle = static_cast<const private_handle_t *>(lease.get());
 	if (handle == nullptr)
 	{
 		MALI_GRALLOC_LOGE("Buffer: %p has not been registered with Gralloc", buffer);
@@ -716,7 +729,8 @@ static hidl_vec<IMapper::MetadataDump> dumpBufferHelper(const private_handle_t* 
 void dumpBuffer(void *buffer, IMapper::dumpBuffer_cb hidl_cb)
 {
 	IMapper::BufferDump bufferDump{};
-	auto handle = static_cast<const private_handle_t *>(gRegisteredHandles->get(buffer));
+	auto lease = gRegisteredHandles->get(buffer);
+	auto handle = static_cast<const private_handle_t *>(lease.get());
 	if (handle == nullptr)
 	{
 		MALI_GRALLOC_LOGE("Buffer: %p has not been registered with Gralloc", buffer);
@@ -740,7 +754,8 @@ void dumpBuffers(IMapper::dumpBuffers_cb hidl_cb)
 
 void getReservedRegion(void *buffer, IMapper::getReservedRegion_cb hidl_cb)
 {
-	auto handle = static_cast<const private_handle_t *>(gRegisteredHandles->get(buffer));
+	auto lease = gRegisteredHandles->get(buffer);
+	auto handle = static_cast<const private_handle_t *>(lease.get());
 	if (handle == nullptr)
 	{
 		MALI_GRALLOC_LOGE("Buffer: %p has not been registered with Gralloc", buffer);

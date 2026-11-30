@@ -21,27 +21,39 @@
 bool RegisteredHandlePool::add(buffer_handle_t bufferHandle)
 {
     std::lock_guard<std::mutex> lock(mutex);
-    return bufPool.insert(bufferHandle).second;
+    // The pool owns registration, not the allocation; freeBuffer releases it.
+    return bufPool.emplace(bufferHandle, Lease(bufferHandle, [](buffer_handle_t) {})).second;
 }
 
-native_handle_t* RegisteredHandlePool::remove(void* buffer)
+native_handle_t* RegisteredHandlePool::remove(void* buffer,
+        const std::function<bool(buffer_handle_t)> &canRemove)
 {
     auto bufferHandle = static_cast<native_handle_t*>(buffer);
-
     std::lock_guard<std::mutex> lock(mutex);
-    return bufPool.erase(bufferHandle) == 1 ? bufferHandle : nullptr;
+    auto it = bufPool.find(bufferHandle);
+    if (it == bufPool.end() || it->second.use_count() != 1 || !canRemove(bufferHandle))
+        return nullptr;
+    bufPool.erase(it);
+    return bufferHandle;
 }
 
-buffer_handle_t RegisteredHandlePool::get(const void* buffer)
+RegisteredHandlePool::Lease RegisteredHandlePool::get(const void* buffer)
 {
     auto bufferHandle = static_cast<buffer_handle_t>(buffer);
-
     std::lock_guard<std::mutex> lock(mutex);
-    return bufPool.count(bufferHandle) == 1 ? bufferHandle : nullptr;
+    auto it = bufPool.find(bufferHandle);
+    return it == bufPool.end() ? Lease{} : it->second;
 }
 
 void RegisteredHandlePool::for_each(std::function<void(const buffer_handle_t &)> fn)
 {
-    std::lock_guard<std::mutex> lock(mutex);
-    std::for_each(bufPool.begin(), bufPool.end(), fn);
+    std::vector<Lease> snapshot;
+    {
+        std::lock_guard<std::mutex> lock(mutex);
+        snapshot.reserve(bufPool.size());
+        for (const auto &entry : bufPool)
+            snapshot.push_back(entry.second);
+    }
+    for (const auto &lease : snapshot)
+        fn(lease.get());
 }

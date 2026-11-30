@@ -21,7 +21,9 @@
 
 #include <cutils/native_handle.h>
 #include <mutex>
-#include <unordered_set>
+#include <unordered_map>
+#include <memory>
+#include <vector>
 #include <algorithm>
 #include <functional>
 
@@ -33,17 +35,19 @@ public:
 	bool add(buffer_handle_t bufferHandle);
 
 	/* Retrieves and removes the buffer handle from internal list */
-	native_handle_t* remove(void* buffer);
+	native_handle_t* remove(void* buffer,
+	                       const std::function<bool(buffer_handle_t)> &canRemove);
 
 	/* Retrieves the buffer handle from internal list */
-	buffer_handle_t get(const void* buffer);
+	using Lease = std::shared_ptr<const native_handle_t>;
+	Lease get(const void* buffer);
 
 	/* Applies a function to each buffer handle */
 	void for_each(std::function<void(const buffer_handle_t &)> fn);
 
 private:
 	std::mutex mutex;
-	std::unordered_set<buffer_handle_t> bufPool;
+	std::unordered_map<buffer_handle_t, Lease> bufPool;
 };
 
 #endif /* GRALLOC_COMMON_REGISTERED_HANDLE_POOL_H */
