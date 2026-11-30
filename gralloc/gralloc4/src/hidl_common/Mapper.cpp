@@ -184,23 +184,12 @@ static Error lockBuffer(buffer_handle_t bufferHandle,
 		return Error::BAD_BUFFER;
 	}
 
-	auto private_handle = private_handle_t::dynamicCast(bufferHandle);
-	if (private_handle->cpu_write != 0 && (cpuUsage & BufferUsage::CPU_WRITE_MASK))
+	if (fenceFd >= 0)
 	{
-		if (fenceFd >= 0)
-		{
-			close(fenceFd);
-		}
-#if 0
-		MALI_GRALLOC_LOGW("Attempt to call lock*() for writing on an already locked buffer (%p)", bufferHandle);
-#endif
-
-		/* TODO: handle simulatneous locks differently. May be keep a global lock count per buffer? */
-	}
-	else if (fenceFd >= 0)
-	{
-		sync_wait(fenceFd, -1);
+		const int status = sync_wait(fenceFd, -1);
 		close(fenceFd);
+		if (status != 0)
+			return Error::BAD_VALUE;
 	}
 
 	void* data = nullptr;
@@ -590,8 +579,8 @@ void flushLockedBuffer(void *buffer, IMapper::flushLockedBuffer_cb hidl_cb)
 		return;
 	}
 
-	mali_gralloc_ion_sync_end(private_handle, false, true);
-	hidl_cb(Error::NONE, hidl_handle{});
+	const int status = mali_gralloc_ion_sync_end(private_handle, false, true);
+	hidl_cb(status == 0 ? Error::NONE : Error::BAD_VALUE, hidl_handle{});
 }
 
 Error rereadLockedBuffer(void *buffer)
@@ -610,8 +599,8 @@ Error rereadLockedBuffer(void *buffer)
 		return Error::BAD_BUFFER;
 	}
 
-	mali_gralloc_ion_sync_start(private_handle, true, false);
-	return Error::NONE;
+	const int status = mali_gralloc_ion_sync_start(private_handle, true, false);
+	return status == 0 ? Error::NONE : Error::BAD_VALUE;
 }
 
 void get(void *buffer, const IMapper::MetadataType &metadataType, IMapper::get_cb hidl_cb)

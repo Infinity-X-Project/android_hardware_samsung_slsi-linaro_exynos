@@ -482,9 +482,7 @@ static int mali_gralloc_lock_flex_async(const buffer_handle_t buffer,
 			return GRALLOC1_ERROR_UNSUPPORTED;
 		}
 
-		buffer_sync(hnd, get_tx_direction(usage));
-
-		return GRALLOC1_ERROR_NONE;
+		return buffer_sync(hnd, get_tx_direction(usage));
 	}
 
 	flex_layout->num_planes = formats[format_idx].total_components();
@@ -746,9 +744,7 @@ static int mali_gralloc_lock_flex_async(const buffer_handle_t buffer,
 		return GRALLOC1_ERROR_UNSUPPORTED;
 	}
 
-	buffer_sync(hnd, get_tx_direction(usage));
-
-	return GRALLOC1_ERROR_NONE;
+	return buffer_sync(hnd, get_tx_direction(usage));
 }
 
 namespace android {
@@ -876,7 +872,9 @@ Error Mapper::lock(buffer_handle_t bufferHandle, uint64_t usage,
 
 int Mapper::unlock(buffer_handle_t bufferHandle) const
 {
-	mali_gralloc_unlock(bufferHandle);
+	const int status = mali_gralloc_unlock(bufferHandle);
+	if (status != 0)
+		MALI_GRALLOC_LOGE("Camera buffer unlock failed: %d", status);
 
 	/* Current gralloc does not create release fence for unlock. return -1 */
 	return -1;

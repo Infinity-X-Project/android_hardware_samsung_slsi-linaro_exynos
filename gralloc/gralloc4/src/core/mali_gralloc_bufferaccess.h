@@ -31,7 +31,7 @@ enum tx_direction
 
 enum tx_direction get_tx_direction(uint64_t usage);
 
-void buffer_sync(private_handle_t* hnd,
+int buffer_sync(private_handle_t* hnd,
                  enum tx_direction direction);
 
 int mali_gralloc_lock(buffer_handle_t buffer, uint64_t usage, int l, int t, int w, int h,

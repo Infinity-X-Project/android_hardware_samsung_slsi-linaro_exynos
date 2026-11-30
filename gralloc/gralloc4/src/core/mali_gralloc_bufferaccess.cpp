@@ -51,38 +51,34 @@ enum tx_direction get_tx_direction(const uint64_t usage)
 	return dir;
 }
 
-void buffer_sync(private_handle_t * const hnd,
-                        const enum tx_direction direction)
+int buffer_sync(private_handle_t * const hnd,
+                const enum tx_direction direction)
 {
 	if (direction != TX_NONE)
 	{
-		hnd->cpu_read = (direction == TX_FROM_DEVICE || direction == TX_BOTH) ? 1 : 0;
-		hnd->cpu_write = (direction == TX_TO_DEVICE || direction == TX_BOTH) ? 1 : 0;
+		const bool read = direction == TX_FROM_DEVICE || direction == TX_BOTH;
+		const bool write = direction == TX_TO_DEVICE || direction == TX_BOTH;
 
 #if defined(GRALLOC_ION_SYNC_ON_LOCK) && GRALLOC_ION_SYNC_ON_LOCK == 1
-		const int status = mali_gralloc_ion_sync_start(hnd,
-		                                               hnd->cpu_read ? true : false,
-		                                               hnd->cpu_write ? true : false);
-		if (status < 0)
-		{
-			return;
-		}
+		const int status = mali_gralloc_ion_sync_start(hnd, read, write);
+		if (status != 0)
+			return status;
 #endif
+		hnd->cpu_read = read;
+		hnd->cpu_write = write;
 	}
 	else if (hnd->cpu_read || hnd->cpu_write)
 	{
 #if defined(GRALLOC_ION_SYNC_ON_LOCK) && GRALLOC_ION_SYNC_ON_LOCK == 1
-		const int status = mali_gralloc_ion_sync_end(hnd,
-		                                             hnd->cpu_read ? true : false,
-		                                             hnd->cpu_write ? true : false);
-		if (status < 0)
-		{
-			return;
-		}
+		const int status = mali_gralloc_ion_sync_end(hnd, hnd->cpu_read != 0,
+		                                            hnd->cpu_write != 0);
+		if (status != 0)
+			return status;
 #endif
 		hnd->cpu_read = 0;
 		hnd->cpu_write = 0;
 	}
+	return 0;
 }
 
 
@@ -122,7 +118,7 @@ int validate_lock_input_parameters(const buffer_handle_t buffer, const int l,
 		}
 
 		/* Test overflow conditions on access region parameters */
-		if (((l + w) < 0) || ((t + h) < 0))
+		if ((int64_t(l) + w > INT32_MAX) || (int64_t(t) + h > INT32_MAX))
 		{
 			MALI_GRALLOC_LOGW("Encountered overflow with access region (l = %d t = %d w = %d and"
 			     " h = %d) in buffer lock request. Locking PID:%d",
@@ -238,9 +234,14 @@ int mali_gralloc_lock(buffer_handle_t buffer,
 		}
 #endif
 
-		*vaddr = (void *)hnd->bases[0];
+		*vaddr = nullptr;
+		if (hnd->fd_count <= 0 || hnd->fd_count > MAX_PLANES || !hnd->bases[0])
+			return -EINVAL;
 
-		buffer_sync(hnd, get_tx_direction(usage));
+		status = buffer_sync(hnd, get_tx_direction(usage));
+		if (status != 0)
+			return status;
+		*vaddr = (void *)hnd->bases[0];
 	}
 
 	return 0;
@@ -270,7 +271,5 @@ int mali_gralloc_unlock(buffer_handle_t buffer)
 	}
 
 	private_handle_t *hnd = (private_handle_t *)buffer;
-	buffer_sync(hnd, TX_NONE);
-
-	return 0;
+	return buffer_sync(hnd, TX_NONE);
 }
