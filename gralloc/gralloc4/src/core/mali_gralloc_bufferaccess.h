@@ -39,6 +39,7 @@ int mali_gralloc_lock(buffer_handle_t buffer, uint64_t usage, int l, int t, int 
 int mali_gralloc_lock_ycbcr(buffer_handle_t buffer, uint64_t usage, int l, int t, int w,
                             int h, android_ycbcr *ycbcr);
 int mali_gralloc_unlock(buffer_handle_t buffer);
+int mali_gralloc_refresh_locked_buffer(buffer_handle_t buffer, bool reread);
 
 int mali_gralloc_get_num_flex_planes(buffer_handle_t buffer, uint32_t *num_planes);
 int mali_gralloc_lock_flex(buffer_handle_t buffer, uint64_t usage, int l, int t,

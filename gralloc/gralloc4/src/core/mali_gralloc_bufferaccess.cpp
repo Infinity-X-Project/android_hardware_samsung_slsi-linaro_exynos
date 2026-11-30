@@ -66,6 +66,25 @@ int buffer_sync(private_handle_t * const hnd,
 }
 
 
+int mali_gralloc_refresh_locked_buffer(buffer_handle_t buffer, bool reread)
+{
+	if (private_handle_t::validate(buffer) < 0)
+		return -EINVAL;
+	auto hnd = const_cast<private_handle_t *>(static_cast<const private_handle_t *>(buffer));
+#if defined(GRALLOC_ION_SYNC_ON_LOCK) && GRALLOC_ION_SYNC_ON_LOCK == 1
+	(void)reread;
+	if (!mali_gralloc_ion_cpu_access_active(hnd))
+		return -EINVAL;
+	return mali_gralloc_ion_refresh_cpu_access(hnd) == 0 ? 0 : -EIO;
+#else
+	if (!hnd->cpu_write && !hnd->cpu_read)
+		return -EINVAL;
+	const int ret = reread ? mali_gralloc_ion_sync_start(hnd, true, false)
+	                       : mali_gralloc_ion_sync_end(hnd, false, true);
+	return ret == 0 ? 0 : -EIO;
+#endif
+}
+
 /*
  *  Validates input parameters of lock request.
  *

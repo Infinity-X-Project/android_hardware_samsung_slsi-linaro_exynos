@@ -17,6 +17,7 @@
  */
 
 #include <inttypes.h>
+#include <errno.h>
 #include <unistd.h>
 #include <mutex>
 #include <sync/sync.h>
@@ -611,23 +612,9 @@ void flushLockedBuffer(void *buffer, IMapper::flushLockedBuffer_cb hidl_cb)
 		return;
 	}
 
-	auto private_handle = const_cast<private_handle_t *>(static_cast<const private_handle_t *>(handle));
-#if defined(GRALLOC_ION_SYNC_ON_LOCK) && GRALLOC_ION_SYNC_ON_LOCK == 1
-	if (!mali_gralloc_ion_cpu_access_active(private_handle))
-	{
-		hidl_cb(Error::BAD_BUFFER, hidl_handle{});
-		return;
-	}
-	const int status = mali_gralloc_ion_refresh_cpu_access(private_handle);
-#else
-	if (!private_handle->cpu_write && !private_handle->cpu_read)
-	{
-		hidl_cb(Error::BAD_BUFFER, hidl_handle{});
-		return;
-	}
-	const int status = mali_gralloc_ion_sync_end(private_handle, false, true);
-#endif
-	hidl_cb(status == 0 ? Error::NONE : Error::NO_RESOURCES, hidl_handle{});
+	const int status = mali_gralloc_refresh_locked_buffer(handle, false);
+	hidl_cb(status == 0 ? Error::NONE :
+	        status == -EINVAL ? Error::BAD_BUFFER : Error::NO_RESOURCES, hidl_handle{});
 }
 
 Error rereadLockedBuffer(void *buffer)
@@ -640,17 +627,9 @@ Error rereadLockedBuffer(void *buffer)
 		return Error::BAD_BUFFER;
 	}
 
-	auto private_handle = const_cast<private_handle_t *>(static_cast<const private_handle_t *>(handle));
-#if defined(GRALLOC_ION_SYNC_ON_LOCK) && GRALLOC_ION_SYNC_ON_LOCK == 1
-	if (!mali_gralloc_ion_cpu_access_active(private_handle))
-		return Error::BAD_BUFFER;
-	const int status = mali_gralloc_ion_refresh_cpu_access(private_handle);
-#else
-	if (!private_handle->cpu_write && !private_handle->cpu_read)
-		return Error::BAD_BUFFER;
-	const int status = mali_gralloc_ion_sync_start(private_handle, true, false);
-#endif
-	return status == 0 ? Error::NONE : Error::NO_RESOURCES;
+	const int status = mali_gralloc_refresh_locked_buffer(handle, true);
+	return status == 0 ? Error::NONE :
+	       status == -EINVAL ? Error::BAD_BUFFER : Error::NO_RESOURCES;
 }
 
 void get(void *buffer, const IMapper::MetadataType &metadataType, IMapper::get_cb hidl_cb)
