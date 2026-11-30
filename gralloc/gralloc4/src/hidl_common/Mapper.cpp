@@ -786,9 +786,17 @@ void getReservedRegion(void *buffer, IMapper::getReservedRegion_cb hidl_cb)
 		hidl_cb(Error::BAD_BUFFER, 0, 0);
 		return;
 	}
-	else if (handle->reserved_region_size == 0)
+	const uint64_t metadataSize = mapper::common::shared_metadata_size()
+#ifdef GRALLOC_LEGACY_V3_HANDLE
+	    + private_handle_t::kAttrPrefix
+#endif
+	    ;
+	if (!handle->attr_base || handle->attr_base == MAP_FAILED ||
+	    handle->attr_size > SIZE_MAX || handle->attr_size < metadataSize ||
+	    handle->reserved_region_size == 0 ||
+	    handle->reserved_region_size > handle->attr_size - metadataSize)
 	{
-		MALI_GRALLOC_LOGE("Buffer: %p has no reserved region", buffer);
+		MALI_GRALLOC_LOGE("Buffer: %p has invalid reserved region storage", buffer);
 		hidl_cb(Error::BAD_BUFFER, 0, 0);
 		return;
 	}
