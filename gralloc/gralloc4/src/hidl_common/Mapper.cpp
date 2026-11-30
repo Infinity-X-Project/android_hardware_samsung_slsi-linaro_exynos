@@ -18,6 +18,7 @@
 
 #include <inttypes.h>
 #include <unistd.h>
+#include <mutex>
 #include <sync/sync.h>
 #include "RegisteredHandlePool.h"
 #include "Mapper.h"
@@ -49,6 +50,9 @@ RegisteredHandlePool* gRegisteredHandles = new RegisteredHandlePool;
 namespace arm {
 namespace mapper {
 namespace common {
+
+// Process-local serialization only; shared metadata wire ABI is unchanged.
+static std::mutex &metadata_mutex = *new std::mutex;
 
 /*
  * Translates the register buffer API into existing gralloc implementation
@@ -660,7 +664,16 @@ void get(void *buffer, const IMapper::MetadataType &metadataType, IMapper::get_c
 		hidl_cb(Error::BAD_BUFFER, hidl_vec<uint8_t>());
 		return;
 	}
-	get_metadata(handle, metadataType, hidl_cb);
+	Error result = Error::UNSUPPORTED;
+	hidl_vec<uint8_t> snapshot;
+	{
+		std::lock_guard<std::mutex> guard(metadata_mutex);
+		get_metadata(handle, metadataType, [&](Error error, const hidl_vec<uint8_t> &value) {
+			result = error;
+			snapshot = value;
+		});
+	}
+	hidl_cb(result, snapshot);
 }
 
 Error set(void *buffer, const IMapper::MetadataType &metadataType, const hidl_vec<uint8_t> &metadata)
@@ -673,6 +686,7 @@ Error set(void *buffer, const IMapper::MetadataType &metadataType, const hidl_ve
 		MALI_GRALLOC_LOGE("Buffer: %p has not been registered with Gralloc", buffer);
 		return Error::BAD_BUFFER;
 	}
+	std::lock_guard<std::mutex> guard(metadata_mutex);
 	return set_metadata(handle, metadataType, metadata);
 }
 
@@ -738,6 +752,7 @@ static hidl_vec<IMapper::MetadataDump> dumpBufferHelper(const private_handle_t* 
 		android::gralloc4::MetadataType_Crop,
 	};
 
+	std::lock_guard<std::mutex> guard(metadata_mutex);
 	std::vector<IMapper::MetadataDump> metadataDumps;
 	for (const auto& metadataType: standardMetadataTypes)
 	{
