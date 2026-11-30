@@ -282,38 +282,46 @@ static int mali_gralloc_ion_sync(const private_handle_t * const hnd,
                                        const bool write,
                                        const bool start)
 {
-	int ret = 0;
-
-	if (hnd == NULL)
-	{
+	if (hnd == nullptr || hnd->fd_count <= 0 || hnd->fd_count > MAX_PLANES)
 		return -EINVAL;
-	}
+
+	int direction = (read ? ION_SYNC_READ : 0) | (write ? ION_SYNC_WRITE : 0);
+	if (!direction)
+		return 0;
 
 	ion_device *dev = ion_device::get();
-	int direction = 0;
-
-	if (read)
-	{
-		direction |= ION_SYNC_READ;
-	}
-	if (write)
-	{
-		direction |= ION_SYNC_WRITE;
-	}
+	if (!dev)
+		return -ENODEV;
 
 	for (int idx = 0; idx < hnd->fd_count; idx++)
 	{
+		if (hnd->fds[idx] < 0)
+			return -EINVAL;
+	}
+
+	int first_error = 0;
+	for (int idx = 0; idx < hnd->fd_count; idx++)
+	{
+		int ret = start ? exynos_ion_sync_start(dev->client(), hnd->fds[idx], direction)
+		                : exynos_ion_sync_end(dev->client(), hnd->fds[idx], direction);
+		if (ret == 0)
+			continue;
+
+		if (!first_error)
+			first_error = ret < 0 ? ret : -EIO;
 		if (start)
 		{
-			ret |= exynos_ion_sync_start(dev->client(), hnd->fds[idx], direction);
-		}
-		else
-		{
-			ret |= exynos_ion_sync_end(dev->client(), hnd->fds[idx], direction);
+			while (idx > 0)
+			{
+				--idx;
+				if (exynos_ion_sync_end(dev->client(), hnd->fds[idx], direction) != 0)
+					MALI_GRALLOC_LOGE("Failed to unwind CPU access for fd %d", hnd->fds[idx]);
+			}
+			break;
 		}
 	}
 
-	return ret;
+	return first_error;
 }
 
 
@@ -636,7 +644,12 @@ int mali_gralloc_ion_allocate(const gralloc_buffer_descriptor_t *descriptors,
 				return -1;
 			}
 
-			mali_gralloc_ion_sync_start(hnd, true, true);
+			if (mali_gralloc_ion_sync_start(hnd, true, true) != 0)
+			{
+				munmap(cpu_ptr, bufDescriptor->alloc_sizes[0]);
+				mali_gralloc_ion_free_internal(pHandle, numDescriptors);
+				return -1;
+			}
 
 			/* For separated plane YUV, there is a header to initialise per plane. */
 			const plane_info_t *plane_info = bufDescriptor->plane_info;
@@ -650,9 +663,13 @@ int mali_gralloc_ion_allocate(const gralloc_buffer_descriptor_t *descriptors,
 				          plane_info[i].alloc_height);
 			}
 
-			mali_gralloc_ion_sync_end(hnd, true, true);
-
+			const int sync_status = mali_gralloc_ion_sync_end(hnd, true, true);
 			munmap(cpu_ptr, bufDescriptor->alloc_sizes[0]);
+			if (sync_status != 0)
+			{
+				mali_gralloc_ion_free_internal(pHandle, numDescriptors);
+				return -1;
+			}
 		}
 	}
 #endif
@@ -705,6 +722,7 @@ int mali_gralloc_ion_map(private_handle_t *hnd)
 			for (int cidx = 0; cidx < fidx; cidx++)
 			{
 				munmap((void*)hnd->bases[cidx], hnd->alloc_sizes[cidx]);
+				hnd->bases[cidx] = 0;
 			}
 
 			return -err;
