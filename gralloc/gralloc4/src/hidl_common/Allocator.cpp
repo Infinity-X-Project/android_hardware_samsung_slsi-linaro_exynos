@@ -16,6 +16,7 @@
  * limitations under the License.
  */
 
+#include <stdint.h>
 #include "SharedMetadata.h"
 #include "Allocator.h"
 #include "core/mali_gralloc_bufferallocation.h"
@@ -72,11 +73,24 @@ void allocate(const buffer_descriptor_t &bufferDescriptor, uint32_t count, IAllo
 			auto hnd = const_cast<private_handle_t *>(reinterpret_cast<const private_handle_t *>(tmpBuffer));
 			hnd->imapper_version = HIDL_MAPPER_VERSION_SCALED;
 
-			hnd->reserved_region_size = bufferDescriptor.reserved_size;
-			hnd->attr_size = mapper::common::shared_metadata_size() + hnd->reserved_region_size;
+			const uint64_t metadataSize = mapper::common::shared_metadata_size()
 #ifdef GRALLOC_LEGACY_V3_HANDLE
-			hnd->attr_size += private_handle_t::kAttrPrefix;
+			    + private_handle_t::kAttrPrefix
 #endif
+			    ;
+#ifdef GRALLOC_LEGACY_V3_HANDLE
+			const uint64_t maxAttrSize = UINT32_MAX;
+#else
+			const uint64_t maxAttrSize = SIZE_MAX;
+#endif
+			if (metadataSize > maxAttrSize || bufferDescriptor.reserved_size > maxAttrSize - metadataSize)
+			{
+				mali_gralloc_buffer_free(tmpBuffer);
+				error = Error::BAD_VALUE;
+				break;
+			}
+			hnd->reserved_region_size = bufferDescriptor.reserved_size;
+			hnd->attr_size = metadataSize + hnd->reserved_region_size;
 
 			if (hnd->get_usage() & GRALLOC_USAGE_ROIINFO)
 			{
@@ -86,6 +100,12 @@ void allocate(const buffer_descriptor_t &bufferDescriptor, uint32_t count, IAllo
 					hnd->attr_size = SZ_4K * 2;
 				}
 
+				if (hnd->attr_size > maxAttrSize - 32768)
+				{
+					mali_gralloc_buffer_free(tmpBuffer);
+					error = Error::BAD_VALUE;
+					break;
+				}
 				hnd->attr_size += 32768;
 			}
 #ifdef GRALLOC_LEGACY_V3_HANDLE
@@ -93,12 +113,23 @@ void allocate(const buffer_descriptor_t &bufferDescriptor, uint32_t count, IAllo
 			hnd->sync_wire_from_ext();
 #endif
 
-			/* TODO: must do error checking */
-			mali_gralloc_ion_allocate_attr(hnd);	
+			if (mali_gralloc_ion_allocate_attr(hnd) != 0)
+			{
+				mali_gralloc_buffer_free(tmpBuffer);
+				error = Error::NO_RESOURCES;
+				break;
+			}
 
-			/* TODO: error check for failure */
 			hnd->attr_base = mmap(nullptr, hnd->attr_size, PROT_READ | PROT_WRITE,
 					MAP_SHARED, hnd->get_share_attr_fd(), 0);
+
+			if (hnd->attr_base == MAP_FAILED)
+			{
+				hnd->attr_base = nullptr;
+				mali_gralloc_buffer_free(tmpBuffer);
+				error = Error::NO_RESOURCES;
+				break;
+			}
 
 			memset(hnd->attr_base, 0, hnd->attr_size);
 

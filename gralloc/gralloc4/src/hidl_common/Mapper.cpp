@@ -17,6 +17,7 @@
  */
 
 #include <inttypes.h>
+#include <unistd.h>
 #include <sync/sync.h>
 #include "RegisteredHandlePool.h"
 #include "Mapper.h"
@@ -250,7 +251,7 @@ static Error unlockBuffer(buffer_handle_t bufferHandle,
 
 void importBuffer(const hidl_handle& rawHandle, IMapper::importBuffer_cb hidl_cb)
 {
-	if (!rawHandle.getNativeHandle())
+	if (!rawHandle.getNativeHandle() || private_handle_t::validate(rawHandle.getNativeHandle()) < 0)
 	{
 		MALI_GRALLOC_LOGE("Invalid buffer handle to import");
 		hidl_cb(Error::BAD_BUFFER, nullptr);
@@ -274,6 +275,26 @@ void importBuffer(const hidl_handle& rawHandle, IMapper::importBuffer_cb hidl_cb
 	{
 		MALI_GRALLOC_LOGE("Failed to clone buffer handle");
 		hidl_cb(Error::NO_RESOURCES, nullptr);
+		return;
+	}
+
+	const auto *imported = static_cast<const private_handle_t *>(bufferHandle);
+	const uint64_t metadataSize = mapper::common::shared_metadata_size()
+#ifdef GRALLOC_LEGACY_V3_HANDLE
+	    + private_handle_t::kAttrPrefix
+#endif
+	    ;
+	// Attribute storage is a DMA-BUF. Query its actual size before mmap.
+	const int attrFd = imported->get_share_attr_fd();
+	const off64_t backingSize = attrFd >= 0 ? lseek64(attrFd, 0, SEEK_END) : -1;
+	if (private_handle_t::validate(bufferHandle) < 0 ||
+	    imported->attr_size > SIZE_MAX || imported->attr_size < metadataSize ||
+	    imported->reserved_region_size > imported->attr_size - metadataSize ||
+	    backingSize < 0 || imported->attr_size > static_cast<uint64_t>(backingSize))
+	{
+		native_handle_close(bufferHandle);
+		native_handle_delete(bufferHandle);
+		hidl_cb(Error::BAD_BUFFER, nullptr);
 		return;
 	}
 

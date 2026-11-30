@@ -551,8 +551,7 @@ int mali_gralloc_ion_allocate_attr(private_handle_t *hnd)
 	}
 
 	int idx = hnd->get_share_attr_fd_index();
-	assert(idx >= 0);
-	if(idx == -1)
+	if (idx < 0)
 	{
 		/* return undefined share_attr index */
 		MALI_GRALLOC_LOGE("failed to get share_attr_fd_index from private_handle");
