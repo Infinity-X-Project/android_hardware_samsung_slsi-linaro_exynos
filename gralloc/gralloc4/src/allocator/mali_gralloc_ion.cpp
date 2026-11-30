@@ -427,7 +427,8 @@ int mali_gralloc_ion_cpu_access(private_handle_t *hnd, bool read, bool write, bo
 	if (start && state->active)
 	{
 		if (state->direction != ION_SYNC_READ || direction != ION_SYNC_READ ||
-		    state->readers == UINT_MAX || state->readers == 0)
+		    state->readers == UINT_MAX || state->readers == 0 ||
+		    state->planes != ((1U << hnd->fd_count) - 1))
 			return -EBUSY;
 		++state->readers;
 		return 0;
@@ -438,7 +439,14 @@ int mali_gralloc_ion_cpu_access(private_handle_t *hnd, bool read, bool write, bo
 		return 0;
 	}
 	if (!start && !state->planes)
+	{
+		state->active = false;
+		state->readers = 0;
+		state->direction = 0;
+		hnd->cpu_read = 0;
+		hnd->cpu_write = 0;
 		return 0;
+	}
 	if (start && !direction)
 		return -EINVAL;
 	ion_device *dev = ion_device::get();
@@ -471,6 +479,53 @@ int mali_gralloc_ion_cpu_access(private_handle_t *hnd, bool read, bool write, bo
 	hnd->cpu_read = read;
 	hnd->cpu_write = write;
 	return 0;
+}
+
+// Refresh cache ownership without ending the client's logical mapper lock.
+// Each END is paired with START in the original direction; a failed START
+// remains absent from the plane mask so unlock never ends it twice.
+int mali_gralloc_ion_refresh_cpu_access(private_handle_t *hnd)
+{
+	if (!hnd || hnd->fd_count <= 0 || hnd->fd_count > MAX_PLANES)
+		return -EINVAL;
+	for (int i = 0; i < hnd->fd_count; ++i)
+		if (hnd->fds[i] < 0)
+			return -EINVAL;
+	auto state = get_cpu_access(hnd);
+	std::lock_guard<std::mutex> guard(state->lock);
+	if (!state->active || !state->direction)
+		return -EINVAL;
+	// Do not change cache ownership while other local readers are active.
+	if (state->readers > 1)
+		return -EBUSY;
+	ion_device *dev = ion_device::get();
+	if (!dev)
+		return -ENODEV;
+	int first_error = 0;
+	for (int i = 0; i < hnd->fd_count; ++i)
+	{
+		const unsigned int bit = 1U << i;
+		if (!(state->planes & bit))
+			continue;
+		const int ret = exynos_ion_sync_end(dev->client(), hnd->fds[i], state->direction);
+		if (!ret)
+			state->planes &= ~bit;
+		else if (!first_error)
+			first_error = ret < 0 ? ret : -EIO;
+	}
+	// Restore ownership even after a partial END failure.
+	for (int i = 0; i < hnd->fd_count; ++i)
+	{
+		const unsigned int bit = 1U << i;
+		if (state->planes & bit)
+			continue;
+		const int ret = exynos_ion_sync_start(dev->client(), hnd->fds[i], state->direction);
+		if (!ret)
+			state->planes |= bit;
+		else if (!first_error)
+			first_error = ret < 0 ? ret : -EIO;
+	}
+	return first_error;
 }
 
 bool mali_gralloc_ion_cpu_access_active(const private_handle_t *hnd)

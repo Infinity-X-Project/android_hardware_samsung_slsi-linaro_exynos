@@ -607,16 +607,23 @@ void flushLockedBuffer(void *buffer, IMapper::flushLockedBuffer_cb hidl_cb)
 		return;
 	}
 
-	auto private_handle = static_cast<const private_handle_t *>(handle);
-	if (!private_handle->cpu_write && !private_handle->cpu_read)
+	auto private_handle = const_cast<private_handle_t *>(static_cast<const private_handle_t *>(handle));
+#if defined(GRALLOC_ION_SYNC_ON_LOCK) && GRALLOC_ION_SYNC_ON_LOCK == 1
+	if (!mali_gralloc_ion_cpu_access_active(private_handle))
 	{
-		MALI_GRALLOC_LOGE("Attempt to call flushLockedBuffer() on an unlocked buffer (%p)", handle);
 		hidl_cb(Error::BAD_BUFFER, hidl_handle{});
 		return;
 	}
-
+	const int status = mali_gralloc_ion_refresh_cpu_access(private_handle);
+#else
+	if (!private_handle->cpu_write && !private_handle->cpu_read)
+	{
+		hidl_cb(Error::BAD_BUFFER, hidl_handle{});
+		return;
+	}
 	const int status = mali_gralloc_ion_sync_end(private_handle, false, true);
-	hidl_cb(status == 0 ? Error::NONE : Error::BAD_VALUE, hidl_handle{});
+#endif
+	hidl_cb(status == 0 ? Error::NONE : Error::NO_RESOURCES, hidl_handle{});
 }
 
 Error rereadLockedBuffer(void *buffer)
@@ -629,15 +636,17 @@ Error rereadLockedBuffer(void *buffer)
 		return Error::BAD_BUFFER;
 	}
 
-	auto private_handle = static_cast<const private_handle_t *>(handle);
-	if (!private_handle->cpu_write && !private_handle->cpu_read)
-	{
-		MALI_GRALLOC_LOGE("Attempt to call rereadLockedBuffer() on an unlocked buffer (%p)", handle);
+	auto private_handle = const_cast<private_handle_t *>(static_cast<const private_handle_t *>(handle));
+#if defined(GRALLOC_ION_SYNC_ON_LOCK) && GRALLOC_ION_SYNC_ON_LOCK == 1
+	if (!mali_gralloc_ion_cpu_access_active(private_handle))
 		return Error::BAD_BUFFER;
-	}
-
+	const int status = mali_gralloc_ion_refresh_cpu_access(private_handle);
+#else
+	if (!private_handle->cpu_write && !private_handle->cpu_read)
+		return Error::BAD_BUFFER;
 	const int status = mali_gralloc_ion_sync_start(private_handle, true, false);
-	return status == 0 ? Error::NONE : Error::BAD_VALUE;
+#endif
+	return status == 0 ? Error::NONE : Error::NO_RESOURCES;
 }
 
 void get(void *buffer, const IMapper::MetadataType &metadataType, IMapper::get_cb hidl_cb)
