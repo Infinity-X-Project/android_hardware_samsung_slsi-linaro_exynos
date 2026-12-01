@@ -308,12 +308,15 @@ struct private_handle_t
 
 	static int validate(const native_handle *h)
 	{
-		const private_handle_t *hnd = (const private_handle_t *)h;
-		if (!h || h->version != sizeof(native_handle) || hnd->magic != sMagic ||
-		    h->numFds + h->numInts != NUM_INTS_IN_PRIVATE_HANDLE)
+		if (!h || h->version != sizeof(native_handle) ||
+		    h->numFds < 1 || h->numFds > MAX_PLANES + 1 ||
+		    h->numInts != static_cast<int>(NUM_INTS_IN_PRIVATE_HANDLE) - h->numFds)
 		{
 			return -EINVAL;
 		}
+		const private_handle_t *hnd = (const private_handle_t *)h;
+		if (hnd->magic != sMagic)
+			return -EINVAL;
 		return 0;
 	}
 

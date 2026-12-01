@@ -283,16 +283,32 @@ void importBuffer(const hidl_handle& rawHandle, IMapper::importBuffer_cb hidl_cb
 		return;
 	}
 
-	const auto *imported = static_cast<const private_handle_t *>(bufferHandle);
+	auto *imported = static_cast<private_handle_t *>(bufferHandle);
+#ifndef GRALLOC_LEGACY_V3_HANDLE
+	// A cloned native handle contains transport copies of the sender's local
+	// addresses and ownership state. Never map/unmap or free using those copies.
+	memset(imported->bases, 0, sizeof(imported->bases));
+	memset(imported->ion_handles, 0, sizeof(imported->ion_handles));
+	imported->attr_ion_handle = 0;
+	imported->attr_base = nullptr;
+	imported->allocating_pid = -1;
+	imported->remote_pid = -1;
+	imported->ref_count = 0;
+	imported->cpu_read = 0;
+	imported->cpu_write = 0;
+#endif
 	const uint64_t metadataSize = mapper::common::shared_metadata_size()
 #ifdef GRALLOC_LEGACY_V3_HANDLE
 	    + private_handle_t::kAttrPrefix
 #endif
 	    ;
 	// Attribute storage is a DMA-BUF. Query its actual size before mmap.
-	const int attrFd = imported->get_share_attr_fd();
+	const int attrFd = imported->fd_count >= 1 && imported->fd_count <= MAX_PLANES &&
+	    imported->fd_count + 1 == bufferHandle->numFds ? imported->get_share_attr_fd() : -1;
 	const off64_t backingSize = attrFd >= 0 ? lseek64(attrFd, 0, SEEK_END) : -1;
 	if (private_handle_t::validate(bufferHandle) < 0 ||
+	    imported->fd_count < 1 || imported->fd_count > MAX_PLANES ||
+	    imported->fd_count + 1 != bufferHandle->numFds ||
 	    imported->attr_size > SIZE_MAX || imported->attr_size < metadataSize ||
 	    imported->reserved_region_size > imported->attr_size - metadataSize ||
 	    backingSize < 0 || imported->attr_size > static_cast<uint64_t>(backingSize))
