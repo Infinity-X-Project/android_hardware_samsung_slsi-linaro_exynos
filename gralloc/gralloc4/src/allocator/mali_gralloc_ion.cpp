@@ -951,7 +951,15 @@ int mali_gralloc_ion_map(private_handle_t *hnd)
 
 int import_exynos_ion_handles(private_handle_t *hnd)
 {
-	int retval = -1;
+	if (!hnd || hnd->fd_count <= 0 || hnd->fd_count > MAX_PLANES)
+		return -EINVAL;
+	for (int idx = 0; idx < hnd->fd_count; idx++)
+		if (hnd->fds[idx] < 0 || hnd->ion_handles[idx])
+			return -EINVAL;
+	if (hnd->attr_ion_handle)
+		return -EINVAL;
+
+	int retval = 0;
 	ion_device *dev = ion_device::get();
 	if (!dev)
 		return -ENODEV;
@@ -961,8 +969,8 @@ int import_exynos_ion_handles(private_handle_t *hnd)
 	{
 		if (hnd->fds[idx] >= 0)
 		{
-			/* TODO: check ion_handles[idx] is 0 */
-			retval = exynos_ion_import_handle(dev->client(), hnd->fds[idx], &hnd->ion_handles[idx]);
+			int imported = 0;
+			retval = exynos_ion_import_handle(dev->client(), hnd->fds[idx], &imported);
 			if (retval)
 			{
 				MALI_GRALLOC_LOGE("error importing ion_handle. ion_client(%d), ion_handle[%d](%d) format(%#" PRIx64 ")",
@@ -970,13 +978,14 @@ int import_exynos_ion_handles(private_handle_t *hnd)
 				hnd->dump(__func__);
 				goto error;
 			}
+			hnd->ion_handles[idx] = imported;
 		}
 	}
 
 	if (attr_fd >= 0)
 	{
-		/* TODO: check attr_ion_handle is 0 */
-		retval = exynos_ion_import_handle(dev->client(), attr_fd, &hnd->attr_ion_handle);
+		int imported = 0;
+		retval = exynos_ion_import_handle(dev->client(), attr_fd, &imported);
 		if (retval)
 		{
 			MALI_GRALLOC_LOGE("error importing attr_ion_handle. ion_client(%d), attr_ion_handle(%d)",
@@ -984,6 +993,7 @@ int import_exynos_ion_handles(private_handle_t *hnd)
 			hnd->dump(__func__);
 			goto error;
 		}
+		hnd->attr_ion_handle = imported;
 	}
 
 	return retval;
@@ -996,6 +1006,8 @@ error:
 
 void free_exynos_ion_handles(private_handle_t *hnd)
 {
+	if (!hnd || hnd->fd_count <= 0 || hnd->fd_count > MAX_PLANES)
+		return;
 	ion_device *dev = ion_device::get();
 	if (!dev)
 		return;
