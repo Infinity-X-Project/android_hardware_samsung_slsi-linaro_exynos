@@ -452,7 +452,7 @@ static bool flex_plane_starts_in_mapping(const private_handle_t *hnd,
 static bool linear_flex_planes_fit_mapping(const private_handle_t *hnd,
                                            const android_flex_layout *layout)
 {
-    if (!flex_plane_starts_in_mapping(hnd, layout) || !hnd->width || !hnd->height)
+    if (!flex_plane_starts_in_mapping(hnd, layout) || hnd->width <= 0 || hnd->height <= 0)
         return false;
     for (uint32_t p = 0; p < layout->num_planes; ++p) {
         const auto &plane = layout->planes[p];
