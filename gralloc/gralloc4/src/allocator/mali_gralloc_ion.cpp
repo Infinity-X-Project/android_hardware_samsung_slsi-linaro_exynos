@@ -913,6 +913,15 @@ int mali_gralloc_ion_map(private_handle_t *hnd)
 	}
 #endif
 
+	// DMA-BUF exporters support SEEK_END to report backing allocation size.
+	// Validate all known extents before any mapping; keep legacy exporters
+	// that do not implement this query on their existing mapping path.
+	for (int i = 0; i < hnd->fd_count; ++i) {
+		const off64_t size = lseek64(hnd->fds[i], 0, SEEK_END);
+		if (size >= 0 && static_cast<uint64_t>(size) < hnd->alloc_sizes[i])
+			return -EINVAL;
+	}
+
 	for (int fidx = 0; fidx < hnd->fd_count; fidx++) {
 		unsigned char *mappedAddress =
 			(unsigned char *)mmap(NULL, hnd->alloc_sizes[fidx], PROT_READ | PROT_WRITE,
