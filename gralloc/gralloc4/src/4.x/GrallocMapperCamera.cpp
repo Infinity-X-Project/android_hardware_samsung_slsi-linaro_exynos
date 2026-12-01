@@ -447,6 +447,46 @@ static bool flex_plane_starts_in_mapping(const private_handle_t *hnd,
     return true;
 }
 
+// Generic linear layouts describe CPU-addressable samples. Vendor-specific
+// compressed and private-data layouts use a different storage contract.
+static bool linear_flex_planes_fit_mapping(const private_handle_t *hnd,
+                                           const android_flex_layout *layout)
+{
+    if (!flex_plane_starts_in_mapping(hnd, layout) || !hnd->width || !hnd->height)
+        return false;
+    for (uint32_t p = 0; p < layout->num_planes; ++p) {
+        const auto &plane = layout->planes[p];
+        if (plane.h_subsampling <= 0 || plane.v_subsampling <= 0 ||
+            plane.h_increment <= 0 || plane.v_increment <= 0 ||
+            plane.bits_per_component <= 0)
+            return false;
+        const uint64_t cols = (static_cast<uint64_t>(hnd->width) - 1) / plane.h_subsampling;
+        const uint64_t rows = (static_cast<uint64_t>(hnd->height) - 1) / plane.v_subsampling;
+        const uint64_t sample = (static_cast<uint64_t>(plane.bits_per_component) + 7) / 8;
+        const uintptr_t address = reinterpret_cast<uintptr_t>(plane.top_left);
+        bool fits = false;
+        for (int i = 0; i < hnd->fd_count; ++i) {
+            const uintptr_t base = static_cast<uintptr_t>(hnd->bases[i]);
+            if (!base || address < base || address - base >= hnd->alloc_sizes[i])
+                continue;
+            uint64_t remaining = hnd->alloc_sizes[i] - (address - base);
+            if (sample > remaining)
+                continue;
+            remaining -= sample;
+            if (rows > remaining / plane.v_increment)
+                continue;
+            remaining -= rows * plane.v_increment;
+            if (cols <= remaining / plane.h_increment) {
+                fits = true;
+                break;
+            }
+        }
+        if (!fits)
+            return false;
+    }
+    return true;
+}
+
 static int mali_gralloc_lock_flex_async(const buffer_handle_t buffer,
                                  const uint64_t usage, const int l, const int t,
                                  const int w, const  int h,
@@ -778,7 +818,7 @@ static int mali_gralloc_lock_flex_async(const buffer_handle_t buffer,
 		return GRALLOC1_ERROR_UNSUPPORTED;
 	}
 
-	if (!flex_plane_starts_in_mapping(hnd, flex_layout))
+	if (!linear_flex_planes_fit_mapping(hnd, flex_layout))
 		return -EINVAL;
 	return buffer_sync(hnd, get_tx_direction(usage));
 }
@@ -896,6 +936,11 @@ Error Mapper::lock(buffer_handle_t bufferHandle, uint64_t usage,
         return Error::BAD_VALUE;
     }
 
+	if (flex.num_planes == 0 || flex.num_planes > 4) {
+		if (acquireFence >= 0)
+			close(acquireFence);
+		return Error::BAD_VALUE;
+	}
 	std::vector<android_flex_plane_t> flexPlanes(flex.num_planes);
     flex.planes = flexPlanes.data();
 
