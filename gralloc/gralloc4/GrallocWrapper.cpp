@@ -13,6 +13,7 @@
 #include <android/hardware/graphics/mapper/4.0/IMapper.h>
 
 #include "GrallocWrapper.h"
+#include "src/hidl_common/MetadataBounds.h"
 
 namespace android {
 
@@ -132,13 +133,22 @@ Error Mapper::lock(buffer_handle_t bufferHandle, uint64_t usage,
     std::vector<PlaneLayout> planes;
     V4::Error v4err = V4::Error::NO_RESOURCES;
     hardware::hidl_vec<uint8_t> raw;
-    auto ret = mMapper->get(buffer, gralloc4::MetadataType_PlaneLayouts,
-            [&](const auto& tmpError, const auto& tmpVec) {
-                v4err = tmpError;
-                if (tmpError == V4::Error::NONE) {
-                    raw = tmpVec;
-                }
-            });
+    // Query the private, CPU-lock-only layout first. Old mappers and formats
+    // outside the opt-in linear policy retain their original metadata path.
+    V4::IMapper::MetadataType cpuType;
+    cpuType.name = "samsung.exynos.graphics.CpuPlaneLayouts";
+    cpuType.value = 1;
+    auto callback = [&](const auto& tmpError, const auto& tmpVec) {
+        v4err = tmpError;
+        if (tmpError == V4::Error::NONE)
+            raw = tmpVec;
+    };
+    auto ret = mMapper->get(buffer, cpuType, callback);
+    const bool cpuLayout = ret.isOk() && v4err == V4::Error::NONE;
+    if (ret.isOk() && v4err == V4::Error::UNSUPPORTED) {
+        v4err = V4::Error::NO_RESOURCES;
+        ret = mMapper->get(buffer, gralloc4::MetadataType_PlaneLayouts, callback);
+    }
     if (!ret.isOk() || v4err != V4::Error::NONE ||
             gralloc4::decodePlaneLayouts(raw, &planes) != OK) {
         ALOGE("failed to get plane layouts for %p (err %d)", bufferHandle, (int)v4err);
@@ -161,6 +171,43 @@ Error Mapper::lock(buffer_handle_t bufferHandle, uint64_t usage,
         ALOGE("buffer %p is not YCbCr (%zu planes)", bufferHandle, planes.size());
         releaseFailedLock();
         return Error::BAD_VALUE;
+    }
+
+    if (cpuLayout) {
+        const auto componentAddress = [&](const PlaneLayout* plane,
+                const auto& type, uintptr_t* address) {
+            for (const auto& comp : plane->components) {
+                if (!hasType(comp, type))
+                    continue;
+                if (comp.offsetInBits < 0 || comp.offsetInBits % 8 ||
+                    comp.sizeInBits != 8 || plane->sampleIncrementInBits < 8 ||
+                    comp.offsetInBits > plane->sampleIncrementInBits - 8 ||
+                    plane->totalSizeInBytes <= comp.offsetInBits / 8)
+                    return false;
+                return metadata_cpu_address(reinterpret_cast<uintptr_t>(base),
+                    plane->offsetInBytes, comp.offsetInBits / 8, address);
+            }
+            return false;
+        };
+        uintptr_t yp, cbp, crp;
+        if (y->strideInBytes <= 0 || y->strideInBytes > UINT32_MAX ||
+            cb->strideInBytes <= 0 || cb->strideInBytes > UINT32_MAX ||
+            cb->strideInBytes != cr->strideInBytes ||
+            (cb->sampleIncrementInBits != 8 && cb->sampleIncrementInBits != 16) ||
+            cb->sampleIncrementInBits != cr->sampleIncrementInBits ||
+            !componentAddress(y, gralloc4::PlaneLayoutComponentType_Y, &yp) ||
+            !componentAddress(cb, gralloc4::PlaneLayoutComponentType_CB, &cbp) ||
+            !componentAddress(cr, gralloc4::PlaneLayoutComponentType_CR, &crp)) {
+            releaseFailedLock();
+            return Error::BAD_VALUE;
+        }
+        outLayout->y = reinterpret_cast<void*>(yp);
+        outLayout->cb = reinterpret_cast<void*>(cbp);
+        outLayout->cr = reinterpret_cast<void*>(crp);
+        outLayout->yStride = static_cast<uint32_t>(y->strideInBytes);
+        outLayout->cStride = static_cast<uint32_t>(cb->strideInBytes);
+        outLayout->chromaStep = static_cast<uint32_t>(cb->sampleIncrementInBits / 8);
+        return Error::NONE;
     }
 
     auto* b = static_cast<uint8_t*>(base);
