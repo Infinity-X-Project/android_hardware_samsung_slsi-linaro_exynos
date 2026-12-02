@@ -1547,11 +1547,12 @@ out:
 #ifdef GRALLOC_PANFROST_LINEAR_BUFFERS
     // Exynos explicit formats bypass ordinary F_LIN/AFBC capability ranking.
     // Do not silently reinterpret compressed or split-bit storage as linear.
-    if (!(usage & GRALLOC_USAGE_PROTECTED) &&
-        (usage & (GRALLOC_USAGE_HW_TEXTURE | GRALLOC_USAGE_HW_RENDER |
+    if ((usage & (GRALLOC_USAGE_HW_TEXTURE | GRALLOC_USAGE_HW_RENDER |
                   GRALLOC_USAGE_GPU_DATA_BUFFER | GRALLOC_USAGE_HW_FB)) &&
-        panfrost_requires_conversion(alloc_format & MALI_GRALLOC_INTFMT_FMT_MASK)) {
-        MALI_GRALLOC_LOGE("GPU buffer requires unsupported Exynos format conversion");
+        ((usage & GRALLOC_USAGE_PROTECTED) ||
+         (alloc_format & MALI_GRALLOC_INTFMT_EXT_MASK) ||
+         panfrost_requires_conversion(alloc_format & MALI_GRALLOC_INTFMT_FMT_MASK))) {
+        MALI_GRALLOC_LOGE("GPU buffer requires unverified protected or non-linear import");
         alloc_format = MALI_GRALLOC_FORMAT_INTERNAL_UNDEFINED;
     }
 #endif

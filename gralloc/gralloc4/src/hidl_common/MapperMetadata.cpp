@@ -284,6 +284,16 @@ static std::vector<std::vector<PlaneLayoutComponent>> plane_layout_components_fr
 }
 
 #ifdef GRALLOC_PANFROST_LINEAR_BUFFERS
+static bool panfrost_layout_blocked(const private_handle_t *h)
+{
+    const uint64_t usage = h->get_usage();
+    return (usage & (GRALLOC_USAGE_HW_TEXTURE | GRALLOC_USAGE_HW_RENDER |
+                     GRALLOC_USAGE_GPU_DATA_BUFFER | GRALLOC_USAGE_HW_FB)) &&
+        ((usage & GRALLOC_USAGE_PROTECTED) ||
+         (h->alloc_format & MALI_GRALLOC_INTFMT_EXT_MASK) ||
+         panfrost_requires_conversion(h->get_alloc_format()));
+}
+
 // Only the plain 8-bit layouts with verified allocation formulas are eligible.
 // Do not reinterpret SBWC, tiled, S10B, P010 or protected buffers as linear.
 static bool use_fd_relative_yuv(const private_handle_t *h)
@@ -355,6 +365,8 @@ static android::status_t get_linear_yuv_layouts(const private_handle_t *h,
 static android::status_t get_plane_layouts(const private_handle_t *handle, std::vector<PlaneLayout> *layouts)
 {
 #ifdef GRALLOC_PANFROST_LINEAR_BUFFERS
+    if (panfrost_layout_blocked(handle))
+        return android::BAD_VALUE;
     if (use_fd_relative_yuv(handle))
         return get_linear_yuv_layouts(handle, layouts, false);
 #endif
@@ -580,10 +592,7 @@ void get_metadata(const private_handle_t *handle, const IMapper::MetadataType &m
 			break;
 		case StandardMetadataType::PIXEL_FORMAT_FOURCC:
 #ifdef GRALLOC_PANFROST_LINEAR_BUFFERS
-            if (!(handle->get_usage() & GRALLOC_USAGE_PROTECTED) &&
-                (handle->get_usage() & (GRALLOC_USAGE_HW_TEXTURE | GRALLOC_USAGE_HW_RENDER |
-                                        GRALLOC_USAGE_GPU_DATA_BUFFER | GRALLOC_USAGE_HW_FB)) &&
-                panfrost_requires_conversion(handle->get_alloc_format())) {
+            if (panfrost_layout_blocked(handle)) {
                 err = android::BAD_VALUE;
                 break;
             }
@@ -592,10 +601,7 @@ void get_metadata(const private_handle_t *handle, const IMapper::MetadataType &m
 			break;
 		case StandardMetadataType::PIXEL_FORMAT_MODIFIER:
 #ifdef GRALLOC_PANFROST_LINEAR_BUFFERS
-            if (!(handle->get_usage() & GRALLOC_USAGE_PROTECTED) &&
-                (handle->get_usage() & (GRALLOC_USAGE_HW_TEXTURE | GRALLOC_USAGE_HW_RENDER |
-                                        GRALLOC_USAGE_GPU_DATA_BUFFER | GRALLOC_USAGE_HW_FB)) &&
-                panfrost_requires_conversion(handle->get_alloc_format())) {
+            if (panfrost_layout_blocked(handle)) {
                 err = android::BAD_VALUE;
                 break;
             }
@@ -929,9 +935,21 @@ void getFromBufferDescriptorInfo(IMapper::BufferDescriptorInfo const &descriptio
 			err = android::gralloc4::encodeUsage(description.usage, &vec);
 			break;
 		case StandardMetadataType::PIXEL_FORMAT_FOURCC:
+#ifdef GRALLOC_PANFROST_LINEAR_BUFFERS
+            if (panfrost_layout_blocked(&partial_handle)) {
+                err = android::BAD_VALUE;
+                break;
+            }
+#endif
 			err = android::gralloc4::encodePixelFormatFourCC(drm_fourcc_from_handle(&partial_handle), &vec);
 			break;
 		case StandardMetadataType::PIXEL_FORMAT_MODIFIER:
+#ifdef GRALLOC_PANFROST_LINEAR_BUFFERS
+            if (panfrost_layout_blocked(&partial_handle)) {
+                err = android::BAD_VALUE;
+                break;
+            }
+#endif
 			err = android::gralloc4::encodePixelFormatModifier(drm_modifier_from_handle(&partial_handle), &vec);
 			break;
 		case StandardMetadataType::ALLOCATION_SIZE:
