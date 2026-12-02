@@ -951,6 +951,18 @@ bool get_supported_format(const uint32_t base_format,
 	                                                 consumer_nodpu_caps);
 	}
 
+#ifdef GRALLOC_PANFROST_LINEAR_BUFFERS
+	/* Suppress AFBC before ranking formats, including the GPU-only fallback.
+	 * Keep protected allocations on their existing policy; secure import is
+	 * a separate activation prerequisite.
+	 */
+	if (!(usage & GRALLOC_USAGE_PROTECTED) &&
+	    (usage & (GRALLOC_USAGE_HW_TEXTURE | GRALLOC_USAGE_HW_RENDER |
+	              GRALLOC_USAGE_GPU_DATA_BUFFER | GRALLOC_USAGE_HW_FB)))
+	{
+		fmt_supported->f_flags &= F_LIN;
+	}
+#endif
 	fmt_supported->base_format = base_format;
 	if (fmt_supported->f_flags & F_AFBC)
 	{

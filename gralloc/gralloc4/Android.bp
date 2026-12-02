@@ -25,6 +25,7 @@ soong_config_module_type {
         "gralloc_hwc_fb_disable_afbc",
         "gralloc_camera_write_raw16",
         "gralloc3_compat_handle",
+        "panfrost_linear_buffers",
     ],
     properties: [
         "cflags",
@@ -56,6 +57,10 @@ soong_config_bool_variable {
 
 soong_config_bool_variable {
     name: "gralloc3_compat_handle",
+}
+
+soong_config_bool_variable {
+    name: "panfrost_linear_buffers",
 }
 
 arm_gralloc_cc_defaults {
@@ -133,6 +138,9 @@ arm_gralloc_cc_defaults {
             cflags: [
                 "-DGRALLOC_CAMERA_WRITE_RAW16=1",
             ],
+        },
+        panfrost_linear_buffers: {
+            cflags: ["-DGRALLOC_PANFROST_LINEAR_BUFFERS=1"],
         },
         gralloc3_compat_handle: {
             cflags: [

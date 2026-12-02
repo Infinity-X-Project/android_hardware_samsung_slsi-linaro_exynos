@@ -32,6 +32,7 @@
 #include "aidl/arm/graphics/ArmMetadataType.h"
 #endif
 #include <vector>
+#include "MetadataBounds.h"
 
 namespace arm
 {
@@ -281,6 +282,11 @@ static std::vector<std::vector<PlaneLayoutComponent>> plane_layout_components_fr
 static android::status_t get_plane_layouts(const private_handle_t *handle, std::vector<PlaneLayout> *layouts)
 {
 	const int num_planes = get_num_planes(handle);
+	if (num_planes < 1 || num_planes > MAX_PLANES || handle->layer_count == 0 ||
+	    handle->fd_count < 1 || handle->fd_count > MAX_PLANES)
+	{
+		return android::BAD_VALUE;
+	}
 	int32_t format_index = get_format_index(handle->alloc_format & MALI_GRALLOC_INTFMT_FMT_MASK);
 	if (format_index < 0)
 	{
@@ -334,19 +340,29 @@ static android::status_t get_plane_layouts(const private_handle_t *handle, std::
 		for (size_t plane_index = 0; plane_index < num_planes; ++plane_index)
 		{
 			int64_t plane_size;
-			if (plane_index < num_planes - 1)
+			if (handle->fd_count == 1)
 			{
-				plane_size = handle->plane_info[plane_index + 1].offset;
+				const uint64_t layer_size = handle->alloc_sizes[0] / handle->layer_count;
+				const auto &plane = handle->plane_info[plane_index];
+				const bool has_next = plane_index + 1 < static_cast<size_t>(num_planes);
+				const int64_t next = has_next ? handle->plane_info[plane_index + 1].offset : 0;
+				if (plane.fd_idx != 0 ||
+				    !metadata_plane_extent(layer_size, plane.offset, has_next, next, &plane_size))
+				{
+					return android::BAD_VALUE;
+				}
 			}
 			else
 			{
-				int64_t layer_size = handle->alloc_sizes[0] / handle->layer_count;
-				plane_size = layer_size - handle->plane_info[plane_index].offset;
-			}
-
-			if (handle->fd_count > 1 && handle->plane_info[plane_index].fd_idx == plane_index)
-			{
-				plane_size = handle->plane_info[plane_index].size;
+				// Standard non-Exynos formats are normally single-fd. Do not
+				// guess an extent for an unfamiliar multi-fd arrangement.
+				const auto &plane = handle->plane_info[plane_index];
+				if (plane.fd_idx != plane_index || plane.fd_idx >= static_cast<uint32_t>(handle->fd_count) ||
+				    !metadata_plane_extent(handle->alloc_sizes[plane.fd_idx], plane.offset,
+				                           false, 0, &plane_size))
+				{
+					return android::BAD_VALUE;
+				}
 			}
 
 			int64_t sample_increment_in_bits = 0;
@@ -483,9 +499,10 @@ void get_metadata(const private_handle_t *handle, const IMapper::MetadataType &m
 		case StandardMetadataType::ALLOCATION_SIZE:
 		{
 			uint64_t total_size = 0;
-			for (int fidx = 0; fidx < handle->fd_count; fidx++)
+			if (!metadata_allocation_size(handle->fd_count, handle->alloc_sizes, &total_size))
 			{
-				total_size += handle->alloc_sizes[fidx];
+				err = android::BAD_VALUE;
+				break;
 			}
 			err = android::gralloc4::encodeAllocationSize(total_size, &vec);
 			break;
@@ -814,9 +831,10 @@ void getFromBufferDescriptorInfo(IMapper::BufferDescriptorInfo const &descriptio
 			 * Is this the right behavior?
 			 */
 			uint64_t total_size = 0;
-			for (int fidx = 0; fidx < descriptor.fd_count; fidx++)
+			if (!metadata_allocation_size(descriptor.fd_count, descriptor.alloc_sizes, &total_size))
 			{
-				total_size += descriptor.alloc_sizes[fidx];
+				err = android::BAD_VALUE;
+				break;
 			}
 			err = android::gralloc4::encodeAllocationSize(total_size, &vec);
 			break;
