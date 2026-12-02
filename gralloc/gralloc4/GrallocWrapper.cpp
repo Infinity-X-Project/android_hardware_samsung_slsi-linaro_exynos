@@ -54,6 +54,12 @@ static Error doLock(const sp<V4::IMapper>& mapper, buffer_handle_t bufferHandle,
         uint64_t usage, const IMapper::Rect& accessRegion, int acquireFence,
         void** outData)
 {
+    if (!outData || !bufferHandle) {
+        if (acquireFence >= 0)
+            close(acquireFence);
+        return Error::BAD_VALUE;
+    }
+    *outData = nullptr;
     auto buffer = const_cast<native_handle_t*>(bufferHandle);
 
     V4::IMapper::Rect rect;
@@ -99,6 +105,12 @@ Error Mapper::lock(buffer_handle_t bufferHandle, uint64_t usage,
         const IMapper::Rect& accessRegion,
         int acquireFence, YCbCrLayout* outLayout) const
 {
+    if (!outLayout) {
+        if (acquireFence >= 0)
+            close(acquireFence);
+        return Error::BAD_VALUE;
+    }
+    *outLayout = {};
     void* base = nullptr;
     Error error = doLock(mMapper, bufferHandle, usage, accessRegion, acquireFence, &base);
     if (error != Error::NONE) {
@@ -106,6 +118,16 @@ Error Mapper::lock(buffer_handle_t bufferHandle, uint64_t usage,
         return error;
     }
 
+    // Error paths own the fence returned by unlock as well.
+    const auto releaseFailedLock = [&]() {
+        int fence = unlock(bufferHandle);
+        if (fence >= 0)
+            close(fence);
+    };
+    if (!base) {
+        releaseFailedLock();
+        return Error::BAD_VALUE;
+    }
     auto buffer = const_cast<native_handle_t*>(bufferHandle);
     std::vector<PlaneLayout> planes;
     V4::Error v4err = V4::Error::NO_RESOURCES;
@@ -120,7 +142,7 @@ Error Mapper::lock(buffer_handle_t bufferHandle, uint64_t usage,
     if (!ret.isOk() || v4err != V4::Error::NONE ||
             gralloc4::decodePlaneLayouts(raw, &planes) != OK) {
         ALOGE("failed to get plane layouts for %p (err %d)", bufferHandle, (int)v4err);
-        unlock(bufferHandle);
+        releaseFailedLock();
         return Error::BAD_VALUE;
     }
 
@@ -137,7 +159,7 @@ Error Mapper::lock(buffer_handle_t bufferHandle, uint64_t usage,
 
     if (!y || !cb || !cr) {
         ALOGE("buffer %p is not YCbCr (%zu planes)", bufferHandle, planes.size());
-        unlock(bufferHandle);
+        releaseFailedLock();
         return Error::BAD_VALUE;
     }
 
