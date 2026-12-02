@@ -33,6 +33,10 @@
 #endif
 #include <vector>
 #include "MetadataBounds.h"
+#ifdef GRALLOC_PANFROST_LINEAR_BUFFERS
+#include "PanfrostBufferPolicy.h"
+#include "mali_gralloc_usages.h"
+#endif
 
 namespace arm
 {
@@ -575,9 +579,27 @@ void get_metadata(const private_handle_t *handle, const IMapper::MetadataType &m
 			err = android::gralloc4::encodePixelFormatRequested(static_cast<PixelFormat>(handle->req_format), &vec);
 			break;
 		case StandardMetadataType::PIXEL_FORMAT_FOURCC:
+#ifdef GRALLOC_PANFROST_LINEAR_BUFFERS
+            if (!(handle->get_usage() & GRALLOC_USAGE_PROTECTED) &&
+                (handle->get_usage() & (GRALLOC_USAGE_HW_TEXTURE | GRALLOC_USAGE_HW_RENDER |
+                                        GRALLOC_USAGE_GPU_DATA_BUFFER | GRALLOC_USAGE_HW_FB)) &&
+                panfrost_requires_conversion(handle->get_alloc_format())) {
+                err = android::BAD_VALUE;
+                break;
+            }
+#endif
 			err = android::gralloc4::encodePixelFormatFourCC(drm_fourcc_from_handle(handle), &vec);
 			break;
 		case StandardMetadataType::PIXEL_FORMAT_MODIFIER:
+#ifdef GRALLOC_PANFROST_LINEAR_BUFFERS
+            if (!(handle->get_usage() & GRALLOC_USAGE_PROTECTED) &&
+                (handle->get_usage() & (GRALLOC_USAGE_HW_TEXTURE | GRALLOC_USAGE_HW_RENDER |
+                                        GRALLOC_USAGE_GPU_DATA_BUFFER | GRALLOC_USAGE_HW_FB)) &&
+                panfrost_requires_conversion(handle->get_alloc_format())) {
+                err = android::BAD_VALUE;
+                break;
+            }
+#endif
 			err = android::gralloc4::encodePixelFormatModifier(drm_modifier_from_handle(handle), &vec);
 			break;
 		case StandardMetadataType::USAGE:

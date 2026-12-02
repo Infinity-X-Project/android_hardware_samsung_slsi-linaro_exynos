@@ -28,6 +28,9 @@
 #include "format_info.h"
 #include "capabilities/gralloc_capabilities.h"
 #include "exynos_format.h"
+#ifdef GRALLOC_PANFROST_LINEAR_BUFFERS
+#include "PanfrostBufferPolicy.h"
+#endif
 
 /* Producer/consumer definitions.
  * CPU: Software access
@@ -1541,6 +1544,17 @@ uint64_t mali_gralloc_select_format(const uint64_t req_format,
 	}
 
 out:
+#ifdef GRALLOC_PANFROST_LINEAR_BUFFERS
+    // Exynos explicit formats bypass ordinary F_LIN/AFBC capability ranking.
+    // Do not silently reinterpret compressed or split-bit storage as linear.
+    if (!(usage & GRALLOC_USAGE_PROTECTED) &&
+        (usage & (GRALLOC_USAGE_HW_TEXTURE | GRALLOC_USAGE_HW_RENDER |
+                  GRALLOC_USAGE_GPU_DATA_BUFFER | GRALLOC_USAGE_HW_FB)) &&
+        panfrost_requires_conversion(alloc_format & MALI_GRALLOC_INTFMT_FMT_MASK)) {
+        MALI_GRALLOC_LOGE("GPU buffer requires unsupported Exynos format conversion");
+        alloc_format = MALI_GRALLOC_FORMAT_INTERNAL_UNDEFINED;
+    }
+#endif
 	MALI_GRALLOC_LOGV("mali_gralloc_select_format: req_format=0x%08" PRIx64 ", usage=0x%" PRIx64
 	      ", req_base_format=0x%" PRIx32 ", alloc_format=0x%" PRIx64,
 	      req_format, usage, req_base_format, alloc_format);

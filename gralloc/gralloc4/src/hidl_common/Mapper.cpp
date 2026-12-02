@@ -36,6 +36,10 @@
 
 #include "MapperMetadata.h"
 #include "SharedMetadata.h"
+#if defined(GRALLOC_LEGACY_V3_HANDLE) && defined(GRALLOC_PANFROST_LINEAR_BUFFERS)
+#include "PanfrostBufferPolicy.h"
+#include "mali_gralloc_usages.h"
+#endif
 
 /* GraphicBufferMapper is expected to be valid (and leaked) during process
  * termination. IMapper, and in turn, gRegisteredHandles must be valid as
@@ -318,6 +322,44 @@ void importBuffer(const hidl_handle& rawHandle, IMapper::importBuffer_cb hidl_cb
 		hidl_cb(Error::BAD_BUFFER, nullptr);
 		return;
 	}
+
+#if defined(GRALLOC_LEGACY_V3_HANDLE) && defined(GRALLOC_PANFROST_LINEAR_BUFFERS)
+    // V3 transport does not carry per-plane sizes. Reconstruct the supported
+    // linear layouts before the mapper or CPU lock consumes the extension.
+    const auto layout = panfrost_yuv_layout(imported->get_alloc_format());
+    if (layout.planes && !(imported->get_usage() & GRALLOC_USAGE_PROTECTED)) {
+        PanfrostWirePlane wire[3] = {};
+        uint64_t sizes[3] = {};
+        bool valid = imported->width > 0 && imported->height > 0 &&
+            !(imported->alloc_format & MALI_GRALLOC_INTFMT_EXT_MASK);
+        for (unsigned i = 0; i < 3; ++i) {
+            const auto &p = imported->plane_info_v3[i];
+            wire[i] = {p.offset, p.byte_stride, p.alloc_width, p.alloc_height};
+        }
+        if (valid)
+            valid = wire[0].width >= static_cast<uint64_t>(imported->width) &&
+                wire[0].height >= static_cast<uint64_t>(imported->height) &&
+                panfrost_rebuild_yuv(layout, imported->fd_count,
+                    imported->plane_count, imported->layer_count,
+                    imported->alloc_sizes, wire, sizes);
+        for (int i = 0; valid && i < imported->fd_count; ++i) {
+            const off64_t size = lseek64(imported->fds[i], 0, SEEK_END);
+            valid = size >= 0 && imported->alloc_sizes[i] <= static_cast<uint64_t>(size);
+        }
+        if (!valid) {
+            native_handle_close(bufferHandle);
+            native_handle_delete(bufferHandle);
+            hidl_cb(Error::BAD_BUFFER, nullptr);
+            return;
+        }
+        for (unsigned i = 0; i < layout.planes; ++i) {
+            imported->plane_info[i].fd_idx = layout.fds == 1 ? 0 : i;
+            imported->plane_info[i].size = sizes[i];
+        }
+        for (unsigned i = layout.planes; i < 3; ++i)
+            imported->plane_info[i] = {};
+    }
+#endif
 
 	const Error error = registerBuffer(bufferHandle);
 	if (error != Error::NONE)
