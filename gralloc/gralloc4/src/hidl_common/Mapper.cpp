@@ -341,7 +341,8 @@ void importBuffer(const hidl_handle& rawHandle, IMapper::importBuffer_cb hidl_cb
                 wire[0].height >= static_cast<uint64_t>(imported->height) &&
                 panfrost_rebuild_yuv(layout, imported->fd_count,
                     imported->plane_count, imported->layer_count,
-                    imported->alloc_sizes, wire, sizes);
+                    imported->alloc_sizes, wire, sizes) &&
+                panfrost_distinct_backing(imported->fds, imported->fd_count, attrFd);
         for (int i = 0; valid && i < imported->fd_count; ++i) {
             const off64_t size = lseek64(imported->fds[i], 0, SEEK_END);
             valid = size >= 0 && imported->alloc_sizes[i] <= static_cast<uint64_t>(size);

@@ -3,6 +3,7 @@
 #define EXYNOS_PANFROST_BUFFER_POLICY_H
 
 #include <stdint.h>
+#include <sys/stat.h>
 #include "exynos_format.h"
 
 // These are the layouts covered by the existing linear YUV metadata path.
@@ -97,6 +98,11 @@ static inline bool panfrost_rebuild_yuv(PanfrostYuvLayout layout,
         (layout.fds != 1 && layout.fds != layout.planes) ||
         fd_count != layout.fds || plane_count != layout.planes || layers != 1)
         return false;
+    // Allocated 4:2:0 dimensions are aligned; logical dimensions may be odd.
+    if ((wire[0].width & 1) || (wire[0].height & 1) ||
+        (plane_count == 3 && (wire[1].width != wire[2].width ||
+                              wire[1].height != wire[2].height)))
+        return false;
     uint64_t padding = 0, end = 0;
     uint64_t result[3] = {};
     for (unsigned i = 0; i < plane_count; ++i) {
@@ -130,6 +136,26 @@ static inline bool panfrost_rebuild_yuv(PanfrostYuvLayout layout,
             return false;
     for (unsigned i = 0; i < 3; ++i)
         sizes[i] = result[i];
+    return true;
+}
+
+// The port kernel assigns unique DMA-BUF inode numbers. Distinct FDs must
+// not alias one another or the independent writable metadata allocation.
+static inline bool panfrost_distinct_backing(const int *fds, unsigned count,
+                                             int attr_fd)
+{
+    if (!fds || count < 1 || count > 3 || attr_fd < 0)
+        return false;
+    struct stat seen[4] = {};
+    for (unsigned i = 0; i <= count; ++i) {
+        const int fd = i == count ? attr_fd : fds[i];
+        if (fd < 0 || fstat(fd, &seen[i]) != 0 || !seen[i].st_ino)
+            return false;
+        for (unsigned j = 0; j < i; ++j)
+            if (seen[i].st_dev == seen[j].st_dev &&
+                seen[i].st_ino == seen[j].st_ino)
+                return false;
+    }
     return true;
 }
 
