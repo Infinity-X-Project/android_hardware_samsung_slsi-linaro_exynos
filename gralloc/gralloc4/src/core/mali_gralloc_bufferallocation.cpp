@@ -787,6 +787,26 @@ static bool validate_format(const format_info_t * const format,
 	return true;
 }
 
+#ifdef GRALLOC_PANFROST_LINEAR_BUFFERS
+/*
+ * Panfrost on Bifrost imports each plane of a linear 8-bit YUV buffer as an
+ * R8 or RG88 texture, and requires every row of such a texture to start on a
+ * 64-byte boundary. The Exynos 16-pixel width padding is not enough: a
+ * 1440-wide camera preview has 1440-byte rows and Mesa refuses the EGLImage,
+ * which makes SurfaceFlinger abort. Pad buffers the GPU samples to 64 bytes.
+ *
+ * Video codec buffers keep the MFC layout: the codec computes its own plane
+ * strides from the 16-aligned width and must not see a different one.
+ */
+static int panfrost_yuv_width_align(uint64_t usage)
+{
+	const uint64_t gpu = GRALLOC_USAGE_HW_TEXTURE | GRALLOC_USAGE_HW_RENDER;
+	const uint64_t video = GRALLOC_USAGE_HW_VIDEO_ENCODER | GRALLOC_USAGE_HW_VIDEO_DECODER;
+
+	return ((usage & gpu) && !(usage & video)) ? 64 : 16;
+}
+#endif
+
 static int prepare_descriptor_exynos_formats(
 		buffer_descriptor_t *bufDescriptor)
 {
@@ -896,7 +916,11 @@ static int prepare_descriptor_exynos_formats(
 		case HAL_PIXEL_FORMAT_EXYNOS_YCrCb_420_SP_M:
 		case HAL_PIXEL_FORMAT_EXYNOS_YCrCb_420_SP_M_FULL:
 		case HAL_PIXEL_FORMAT_EXYNOS_YCbCr_420_SP_M:
+#ifdef GRALLOC_PANFROST_LINEAR_BUFFERS
+			w = GRALLOC_ALIGN(w, panfrost_yuv_width_align(usage));
+#else
 			w = GRALLOC_ALIGN(w, 16);
+#endif
 			h = GRALLOC_ALIGN(h, 16);
 			fd_count = 2;
 			plane_count = setup_420_sp(w, h, fd_count, bufDescriptor->plane_info);
