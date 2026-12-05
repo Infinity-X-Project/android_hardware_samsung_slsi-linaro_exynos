@@ -1546,14 +1546,18 @@ uint64_t mali_gralloc_select_format(const uint64_t req_format,
 out:
 #ifdef GRALLOC_PANFROST_LINEAR_BUFFERS
     // Exynos explicit formats bypass ordinary F_LIN/AFBC capability ranking.
-    // Do not silently reinterpret compressed or split-bit storage as linear.
+    // Keep their storage: the display controller scans out protected,
+    // compressed and split-bit video directly, and SurfaceFlinger asks for
+    // GPU texture usage on every layer. The GPU cannot sample these
+    // layouts, so the mapper publishes no plane layouts for them and Mesa
+    // rejects the import instead of misreading them as linear.
     if ((usage & (GRALLOC_USAGE_HW_TEXTURE | GRALLOC_USAGE_HW_RENDER |
                   GRALLOC_USAGE_GPU_DATA_BUFFER | GRALLOC_USAGE_HW_FB)) &&
         ((usage & GRALLOC_USAGE_PROTECTED) ||
          (alloc_format & MALI_GRALLOC_INTFMT_EXT_MASK) ||
          panfrost_requires_conversion(alloc_format & MALI_GRALLOC_INTFMT_FMT_MASK))) {
-        MALI_GRALLOC_LOGE("GPU buffer requires unverified protected or non-linear import");
-        alloc_format = MALI_GRALLOC_FORMAT_INTERNAL_UNDEFINED;
+        MALI_GRALLOC_LOGV("GPU usage on a layout Panfrost cannot import: 0x%" PRIx64,
+                          alloc_format);
     }
 #endif
 	MALI_GRALLOC_LOGV("mali_gralloc_select_format: req_format=0x%08" PRIx64 ", usage=0x%" PRIx64
