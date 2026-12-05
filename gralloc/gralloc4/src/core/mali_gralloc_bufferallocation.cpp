@@ -798,12 +798,27 @@ static bool validate_format(const format_info_t * const format,
  * Video codec buffers keep the MFC layout: the codec computes its own plane
  * strides from the 16-aligned width and must not see a different one.
  */
-static int panfrost_yuv_width_align(uint64_t usage)
+static bool panfrost_gpu_samples_yuv(uint64_t usage)
 {
 	const uint64_t gpu = GRALLOC_USAGE_HW_TEXTURE | GRALLOC_USAGE_HW_RENDER;
 	const uint64_t video = GRALLOC_USAGE_HW_VIDEO_ENCODER | GRALLOC_USAGE_HW_VIDEO_DECODER;
 
-	return ((usage & gpu) && !(usage & video)) ? 64 : 16;
+	return (usage & gpu) && !(usage & video);
+}
+
+/* Width alignment for semi-planar layouts: luma and CbCr rows are w bytes. */
+static int panfrost_yuv_width_align(uint64_t usage)
+{
+	return panfrost_gpu_samples_yuv(usage) ? 64 : 16;
+}
+
+/*
+ * Width alignment for fully planar 4:2:0 layouts: the chroma rows are w/2
+ * bytes, so the luma width needs 128 for the chroma rows to reach 64.
+ */
+static int panfrost_planar_width_align(uint64_t usage, int base)
+{
+	return panfrost_gpu_samples_yuv(usage) ? 128 : base;
 }
 #endif
 
@@ -887,6 +902,10 @@ static int prepare_descriptor_exynos_formats(
 #if defined(GRALLOC_SUPPORT_YCRCB_420_SP_ALIGN_16)
 			w = GRALLOC_ALIGN(w, 16);
 #endif
+#ifdef GRALLOC_PANFROST_LINEAR_BUFFERS
+			if (panfrost_gpu_samples_yuv(usage))
+				w = GRALLOC_ALIGN(w, 64);
+#endif
 			fd_count = 1;
 			h = GRALLOC_ALIGN(h, 2);
 			plane_count = setup_420_sp(w, h, fd_count, bufDescriptor->plane_info);
@@ -894,7 +913,11 @@ static int prepare_descriptor_exynos_formats(
 
 		case HAL_PIXEL_FORMAT_EXYNOS_YV12_M:
 		case HAL_PIXEL_FORMAT_EXYNOS_YCbCr_420_P_M:
+#ifdef GRALLOC_PANFROST_LINEAR_BUFFERS
+			w = GRALLOC_ALIGN(w, panfrost_planar_width_align(usage, 32));
+#else
 			w = GRALLOC_ALIGN(w, 32);
+#endif
 			h = GRALLOC_ALIGN(h, 16);
 			fd_count = 3;
 			plane_count = setup_420_p(w, h, fd_count, bufDescriptor->plane_info);
@@ -908,7 +931,11 @@ static int prepare_descriptor_exynos_formats(
 			break;
 
 		case HAL_PIXEL_FORMAT_EXYNOS_YCbCr_420_P:
+#ifdef GRALLOC_PANFROST_LINEAR_BUFFERS
+			w = GRALLOC_ALIGN(w, panfrost_planar_width_align(usage, 16));
+#else
 			w = GRALLOC_ALIGN(w, 16);
+#endif
 			fd_count = 1;
 			plane_count = setup_420_p(w, h, fd_count, bufDescriptor->plane_info);
 			break;
@@ -927,7 +954,11 @@ static int prepare_descriptor_exynos_formats(
 			break;
 
 		case HAL_PIXEL_FORMAT_EXYNOS_YCbCr_420_SPN:
+#ifdef GRALLOC_PANFROST_LINEAR_BUFFERS
+			w = GRALLOC_ALIGN(w, panfrost_yuv_width_align(usage));
+#else
 			w = GRALLOC_ALIGN(w, 16);
+#endif
 			h = GRALLOC_ALIGN(h, 16);
 			fd_count = 1;
 

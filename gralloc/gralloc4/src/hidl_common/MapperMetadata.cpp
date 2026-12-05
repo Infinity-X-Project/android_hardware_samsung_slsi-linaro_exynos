@@ -299,6 +299,7 @@ static bool panfrost_layout_blocked(const private_handle_t *h)
 static bool use_fd_relative_yuv(const private_handle_t *h)
 {
     switch (h->get_alloc_format()) {
+    case HAL_PIXEL_FORMAT_YCrCb_420_SP:
     case HAL_PIXEL_FORMAT_EXYNOS_YCrCb_420_SP_M:
     case HAL_PIXEL_FORMAT_EXYNOS_YCrCb_420_SP_M_FULL:
     case HAL_PIXEL_FORMAT_EXYNOS_YCbCr_420_SP_M:
