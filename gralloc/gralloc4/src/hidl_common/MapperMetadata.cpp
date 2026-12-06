@@ -332,19 +332,29 @@ static android::status_t get_linear_yuv_layouts(const private_handle_t *h,
         const auto &plane = h->plane_info[i];
         const uint32_t fd = h->fd_count == 1 ? 0 : i;
         const uint64_t step = i != 0 && count == 2 ? 2 : 1;
+        // A single-buffer layout from the generic allocation path records the
+        // whole allocation as plane 0 and leaves the later plane sizes at 0
+        // (seen on the camera's NV21 preview-callback buffers). Derive each
+        // plane's extent from its rows; metadata_linear_plane() still bounds
+        // it by the allocation. Separate buffers keep their recorded size.
+        if (h->fd_count == 1 && (!plane.byte_stride || !plane.alloc_height))
+            return android::BAD_VALUE;
+        const uint64_t plane_size = h->fd_count == 1 ?
+            static_cast<uint64_t>(plane.byte_stride) * static_cast<uint64_t>(plane.alloc_height) :
+            static_cast<uint64_t>(plane.size);
         // The Samsung semiplanar allocator stores chroma width in bytes.
         if (plane.fd_idx != fd || !plane.alloc_width ||
             plane.alloc_width % step ||
-            !metadata_linear_plane(h->alloc_sizes[fd], plane.offset, plane.size,
+            !metadata_linear_plane(h->alloc_sizes[fd], plane.offset, plane_size,
                                    plane.byte_stride, plane.alloc_height, plane.alloc_width) ||
             (h->fd_count == 1 && static_cast<uint64_t>(plane.offset) < last_end) ||
             ((i == 0 || h->fd_count != 1) && plane.offset != 0) ||
             (i != 0 && h->fd_count == 1 && plane.offset == 0))
             return android::BAD_VALUE;
-        last_end = static_cast<uint64_t>(plane.offset) + plane.size;
+        last_end = static_cast<uint64_t>(plane.offset) + plane_size;
         int64_t offset = plane.offset;
         if (cpu_layout && !metadata_cpu_displacement(h->bases[0], h->bases[fd],
-                plane.offset, plane.size, &offset))
+                plane.offset, plane_size, &offset))
             return android::BAD_VALUE;
         PlaneLayout layout = {
             .offsetInBytes = offset,
@@ -352,7 +362,7 @@ static android::status_t get_linear_yuv_layouts(const private_handle_t *h,
             .strideInBytes = plane.byte_stride,
             .widthInSamples = static_cast<int64_t>(plane.alloc_width / step),
             .heightInSamples = plane.alloc_height,
-            .totalSizeInBytes = static_cast<int64_t>(plane.size),
+            .totalSizeInBytes = static_cast<int64_t>(plane_size),
             .horizontalSubsampling = i == 0 ? 1 : 2,
             .verticalSubsampling = i == 0 ? 1 : 2,
             .components = components[i],
