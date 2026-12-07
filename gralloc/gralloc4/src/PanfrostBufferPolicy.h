@@ -90,9 +90,9 @@ struct PanfrostWirePlane {
 };
 
 static inline bool panfrost_rebuild_yuv(PanfrostYuvLayout layout,
-        unsigned fd_count, unsigned plane_count, unsigned layers,
-        const uint64_t (&alloc)[3], const PanfrostWirePlane (&wire)[3],
-        uint64_t (&sizes)[3])
+                                        unsigned fd_count, unsigned plane_count, unsigned layers,
+                                        const uint64_t (&alloc)[3], const PanfrostWirePlane (&wire)[3],
+                                        uint64_t (&sizes)[3])
 {
     if ((layout.planes != 2 && layout.planes != 3) ||
         (layout.fds != 1 && layout.fds != layout.planes) ||
@@ -111,8 +111,8 @@ static inline bool panfrost_rebuild_yuv(PanfrostYuvLayout layout,
         if (!p.width || !p.height || p.stride != p.width ||
             p.stride > UINT64_MAX / p.height ||
             (i && (p.height < (wire[0].height / 2 + wire[0].height % 2) ||
-             (plane_count == 2 ? p.width != wire[0].width :
-              p.width < (wire[0].width / 2 + wire[0].width % 2)))))
+                   (plane_count == 2 ? p.width != wire[0].width :
+                    p.width < (wire[0].width / 2 + wire[0].width % 2)))))
             return false;
         const uint64_t pixels = p.stride * p.height;
         if (i == 0 && layout.spn_padding) {
@@ -159,4 +159,4 @@ static inline bool panfrost_distinct_backing(const int *fds, unsigned count,
     return true;
 }
 
-#endif
+#endif  // EXYNOS_PANFROST_BUFFER_POLICY_H

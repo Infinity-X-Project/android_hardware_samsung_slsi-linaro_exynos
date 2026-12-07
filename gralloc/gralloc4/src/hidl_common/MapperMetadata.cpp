@@ -286,100 +286,100 @@ static std::vector<std::vector<PlaneLayoutComponent>> plane_layout_components_fr
 #ifdef GRALLOC_PANFROST_LINEAR_BUFFERS
 static bool panfrost_layout_blocked(const private_handle_t *h)
 {
-    const uint64_t usage = h->get_usage();
-    return (usage & (GRALLOC_USAGE_HW_TEXTURE | GRALLOC_USAGE_HW_RENDER |
-                     GRALLOC_USAGE_GPU_DATA_BUFFER | GRALLOC_USAGE_HW_FB)) &&
-        ((usage & GRALLOC_USAGE_PROTECTED) ||
-         (h->alloc_format & MALI_GRALLOC_INTFMT_EXT_MASK) ||
-         panfrost_requires_conversion(h->get_alloc_format()));
+	const uint64_t usage = h->get_usage();
+	return (usage & (GRALLOC_USAGE_HW_TEXTURE | GRALLOC_USAGE_HW_RENDER |
+					 GRALLOC_USAGE_GPU_DATA_BUFFER | GRALLOC_USAGE_HW_FB)) &&
+		((usage & GRALLOC_USAGE_PROTECTED) ||
+		 (h->alloc_format & MALI_GRALLOC_INTFMT_EXT_MASK) ||
+		 panfrost_requires_conversion(h->get_alloc_format()));
 }
 
 // Only the plain 8-bit layouts with verified allocation formulas are eligible.
 // Do not reinterpret SBWC, tiled, S10B, P010 or protected buffers as linear.
 static bool use_fd_relative_yuv(const private_handle_t *h)
 {
-    switch (h->get_alloc_format()) {
-    case HAL_PIXEL_FORMAT_YCrCb_420_SP:
-    case HAL_PIXEL_FORMAT_EXYNOS_YCrCb_420_SP_M:
-    case HAL_PIXEL_FORMAT_EXYNOS_YCrCb_420_SP_M_FULL:
-    case HAL_PIXEL_FORMAT_EXYNOS_YCbCr_420_SP_M:
-    case HAL_PIXEL_FORMAT_EXYNOS_YCbCr_420_SPN:
-    case HAL_PIXEL_FORMAT_EXYNOS_YV12_M:
-    case HAL_PIXEL_FORMAT_EXYNOS_YCbCr_420_P_M:
-    case HAL_PIXEL_FORMAT_EXYNOS_YCbCr_420_P:
-        return true;
-    default:
-        return false;
-    }
+	switch (h->get_alloc_format()) {
+	case HAL_PIXEL_FORMAT_YCrCb_420_SP:
+	case HAL_PIXEL_FORMAT_EXYNOS_YCrCb_420_SP_M:
+	case HAL_PIXEL_FORMAT_EXYNOS_YCrCb_420_SP_M_FULL:
+	case HAL_PIXEL_FORMAT_EXYNOS_YCbCr_420_SP_M:
+	case HAL_PIXEL_FORMAT_EXYNOS_YCbCr_420_SPN:
+	case HAL_PIXEL_FORMAT_EXYNOS_YV12_M:
+	case HAL_PIXEL_FORMAT_EXYNOS_YCbCr_420_P_M:
+	case HAL_PIXEL_FORMAT_EXYNOS_YCbCr_420_P:
+		return true;
+	default:
+		return false;
+	}
 }
 
 static android::status_t get_linear_yuv_layouts(const private_handle_t *h,
-        std::vector<PlaneLayout> *layouts, bool cpu_layout)
+		std::vector<PlaneLayout> *layouts, bool cpu_layout)
 {
-    if (h->layer_count != 1 || h->fd_count < 1 || h->fd_count > MAX_PLANES ||
-        (h->alloc_format & MALI_GRALLOC_INTFMT_EXT_MASK) ||
-        (h->get_usage() & BufferUsage::PROTECTED))
-        return android::BAD_VALUE;
-    if (cpu_layout && (!h->cpu_read && !h->cpu_write))
-        return android::BAD_VALUE;
-    const auto components = plane_layout_components_from_handle(h);
-    const size_t count = components.size();
-    if ((count != 2 && count != 3) ||
-        (h->fd_count != 1 && static_cast<size_t>(h->fd_count) != count))
-        return android::BAD_VALUE;
-    uint64_t last_end = 0;
-    for (size_t i = 0; i < count; ++i) {
-        const auto &plane = h->plane_info[i];
-        const uint32_t fd = h->fd_count == 1 ? 0 : i;
-        const uint64_t step = i != 0 && count == 2 ? 2 : 1;
-        // A single-buffer layout from the generic allocation path records the
-        // whole allocation as plane 0 and leaves the later plane sizes at 0
-        // (seen on the camera's NV21 preview-callback buffers). Derive each
-        // plane's extent from its rows; metadata_linear_plane() still bounds
-        // it by the allocation. Separate buffers keep their recorded size.
-        if (h->fd_count == 1 && (!plane.byte_stride || !plane.alloc_height))
-            return android::BAD_VALUE;
-        const uint64_t plane_size = h->fd_count == 1 ?
-            static_cast<uint64_t>(plane.byte_stride) * static_cast<uint64_t>(plane.alloc_height) :
-            static_cast<uint64_t>(plane.size);
-        // The Samsung semiplanar allocator stores chroma width in bytes.
-        if (plane.fd_idx != fd || !plane.alloc_width ||
-            plane.alloc_width % step ||
-            !metadata_linear_plane(h->alloc_sizes[fd], plane.offset, plane_size,
-                                   plane.byte_stride, plane.alloc_height, plane.alloc_width) ||
-            (h->fd_count == 1 && static_cast<uint64_t>(plane.offset) < last_end) ||
-            ((i == 0 || h->fd_count != 1) && plane.offset != 0) ||
-            (i != 0 && h->fd_count == 1 && plane.offset == 0))
-            return android::BAD_VALUE;
-        last_end = static_cast<uint64_t>(plane.offset) + plane_size;
-        int64_t offset = plane.offset;
-        if (cpu_layout && !metadata_cpu_displacement(h->bases[0], h->bases[fd],
-                plane.offset, plane_size, &offset))
-            return android::BAD_VALUE;
-        PlaneLayout layout = {
-            .offsetInBytes = offset,
-            .sampleIncrementInBits = static_cast<int64_t>(step * 8),
-            .strideInBytes = plane.byte_stride,
-            .widthInSamples = static_cast<int64_t>(plane.alloc_width / step),
-            .heightInSamples = plane.alloc_height,
-            .totalSizeInBytes = static_cast<int64_t>(plane_size),
-            .horizontalSubsampling = i == 0 ? 1 : 2,
-            .verticalSubsampling = i == 0 ? 1 : 2,
-            .components = components[i],
-        };
-        layouts->push_back(layout);
-    }
-    return android::OK;
+	if (h->layer_count != 1 || h->fd_count < 1 || h->fd_count > MAX_PLANES ||
+		(h->alloc_format & MALI_GRALLOC_INTFMT_EXT_MASK) ||
+		(h->get_usage() & BufferUsage::PROTECTED))
+		return android::BAD_VALUE;
+	if (cpu_layout && (!h->cpu_read && !h->cpu_write))
+		return android::BAD_VALUE;
+	const auto components = plane_layout_components_from_handle(h);
+	const size_t count = components.size();
+	if ((count != 2 && count != 3) ||
+		(h->fd_count != 1 && static_cast<size_t>(h->fd_count) != count))
+		return android::BAD_VALUE;
+	uint64_t last_end = 0;
+	for (size_t i = 0; i < count; ++i) {
+		const auto &plane = h->plane_info[i];
+		const uint32_t fd = h->fd_count == 1 ? 0 : i;
+		const uint64_t step = i != 0 && count == 2 ? 2 : 1;
+		// A single-buffer layout from the generic allocation path records the
+		// whole allocation as plane 0 and leaves the later plane sizes at 0
+		// (seen on the camera's NV21 preview-callback buffers). Derive each
+		// plane's extent from its rows; metadata_linear_plane() still bounds
+		// it by the allocation. Separate buffers keep their recorded size.
+		if (h->fd_count == 1 && (!plane.byte_stride || !plane.alloc_height))
+			return android::BAD_VALUE;
+		const uint64_t plane_size = h->fd_count == 1 ?
+			static_cast<uint64_t>(plane.byte_stride) * static_cast<uint64_t>(plane.alloc_height) :
+			static_cast<uint64_t>(plane.size);
+		// The Samsung semiplanar allocator stores chroma width in bytes.
+		if (plane.fd_idx != fd || !plane.alloc_width ||
+			plane.alloc_width % step ||
+			!metadata_linear_plane(h->alloc_sizes[fd], plane.offset, plane_size,
+								   plane.byte_stride, plane.alloc_height, plane.alloc_width) ||
+			(h->fd_count == 1 && static_cast<uint64_t>(plane.offset) < last_end) ||
+			((i == 0 || h->fd_count != 1) && plane.offset != 0) ||
+			(i != 0 && h->fd_count == 1 && plane.offset == 0))
+			return android::BAD_VALUE;
+		last_end = static_cast<uint64_t>(plane.offset) + plane_size;
+		int64_t offset = plane.offset;
+		if (cpu_layout && !metadata_cpu_displacement(h->bases[0], h->bases[fd],
+				plane.offset, plane_size, &offset))
+			return android::BAD_VALUE;
+		PlaneLayout layout = {
+			.offsetInBytes = offset,
+			.sampleIncrementInBits = static_cast<int64_t>(step * 8),
+			.strideInBytes = plane.byte_stride,
+			.widthInSamples = static_cast<int64_t>(plane.alloc_width / step),
+			.heightInSamples = plane.alloc_height,
+			.totalSizeInBytes = static_cast<int64_t>(plane_size),
+			.horizontalSubsampling = i == 0 ? 1 : 2,
+			.verticalSubsampling = i == 0 ? 1 : 2,
+			.components = components[i],
+		};
+		layouts->push_back(layout);
+	}
+	return android::OK;
 }
 #endif
 
 static android::status_t get_plane_layouts(const private_handle_t *handle, std::vector<PlaneLayout> *layouts)
 {
 #ifdef GRALLOC_PANFROST_LINEAR_BUFFERS
-    if (panfrost_layout_blocked(handle))
-        return android::BAD_VALUE;
-    if (use_fd_relative_yuv(handle))
-        return get_linear_yuv_layouts(handle, layouts, false);
+	if (panfrost_layout_blocked(handle))
+		return android::BAD_VALUE;
+	if (use_fd_relative_yuv(handle))
+		return get_linear_yuv_layouts(handle, layouts, false);
 #endif
 	const int num_planes = get_num_planes(handle);
 	if (num_planes < 1 || num_planes > MAX_PLANES || handle->layer_count == 0 ||
@@ -560,18 +560,18 @@ void get_metadata(const private_handle_t *handle, const IMapper::MetadataType &m
 	hidl_vec<uint8_t> vec;
 
 #ifdef GRALLOC_PANFROST_LINEAR_BUFFERS
-    if (metadataType.name == "samsung.exynos.graphics.CpuPlaneLayouts" && metadataType.value == 1) {
-        if (!use_fd_relative_yuv(handle)) {
-            hidl_cb(Error::UNSUPPORTED, vec);
-            return;
-        }
-        std::vector<PlaneLayout> layouts;
-        auto err = get_linear_yuv_layouts(handle, &layouts, true);
-        if (!err)
-            err = android::gralloc4::encodePlaneLayouts(layouts, &vec);
-        hidl_cb(err ? Error::BAD_VALUE : Error::NONE, vec);
-        return;
-    }
+	if (metadataType.name == "samsung.exynos.graphics.CpuPlaneLayouts" && metadataType.value == 1) {
+		if (!use_fd_relative_yuv(handle)) {
+			hidl_cb(Error::UNSUPPORTED, vec);
+			return;
+		}
+		std::vector<PlaneLayout> layouts;
+		auto err = get_linear_yuv_layouts(handle, &layouts, true);
+		if (!err)
+			err = android::gralloc4::encodePlaneLayouts(layouts, &vec);
+		hidl_cb(err ? Error::BAD_VALUE : Error::NONE, vec);
+		return;
+	}
 #endif
 	if (android::gralloc4::isStandardMetadataType(metadataType))
 	{
@@ -603,19 +603,19 @@ void get_metadata(const private_handle_t *handle, const IMapper::MetadataType &m
 			break;
 		case StandardMetadataType::PIXEL_FORMAT_FOURCC:
 #ifdef GRALLOC_PANFROST_LINEAR_BUFFERS
-            if (panfrost_layout_blocked(handle)) {
-                err = android::BAD_VALUE;
-                break;
-            }
+			if (panfrost_layout_blocked(handle)) {
+				err = android::BAD_VALUE;
+				break;
+			}
 #endif
 			err = android::gralloc4::encodePixelFormatFourCC(drm_fourcc_from_handle(handle), &vec);
 			break;
 		case StandardMetadataType::PIXEL_FORMAT_MODIFIER:
 #ifdef GRALLOC_PANFROST_LINEAR_BUFFERS
-            if (panfrost_layout_blocked(handle)) {
-                err = android::BAD_VALUE;
-                break;
-            }
+			if (panfrost_layout_blocked(handle)) {
+				err = android::BAD_VALUE;
+				break;
+			}
 #endif
 			err = android::gralloc4::encodePixelFormatModifier(drm_modifier_from_handle(handle), &vec);
 			break;
@@ -947,19 +947,19 @@ void getFromBufferDescriptorInfo(IMapper::BufferDescriptorInfo const &descriptio
 			break;
 		case StandardMetadataType::PIXEL_FORMAT_FOURCC:
 #ifdef GRALLOC_PANFROST_LINEAR_BUFFERS
-            if (panfrost_layout_blocked(&partial_handle)) {
-                err = android::BAD_VALUE;
-                break;
-            }
+			if (panfrost_layout_blocked(&partial_handle)) {
+				err = android::BAD_VALUE;
+				break;
+			}
 #endif
 			err = android::gralloc4::encodePixelFormatFourCC(drm_fourcc_from_handle(&partial_handle), &vec);
 			break;
 		case StandardMetadataType::PIXEL_FORMAT_MODIFIER:
 #ifdef GRALLOC_PANFROST_LINEAR_BUFFERS
-            if (panfrost_layout_blocked(&partial_handle)) {
-                err = android::BAD_VALUE;
-                break;
-            }
+			if (panfrost_layout_blocked(&partial_handle)) {
+				err = android::BAD_VALUE;
+				break;
+			}
 #endif
 			err = android::gralloc4::encodePixelFormatModifier(drm_modifier_from_handle(&partial_handle), &vec);
 			break;
