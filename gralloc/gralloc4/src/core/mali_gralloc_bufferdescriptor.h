@@ -49,6 +49,9 @@ struct buffer_descriptor_t
 	 * allocate the buffer.
 	 */
 	uint64_t alloc_sizes[MAX_PLANES];
+	/* Allocator-local AFBC layout; not part of the native handle. */
+	uint64_t afbc_layer_stride;
+	uint32_t afbc_layers;
 	int pixel_stride;
 	uint64_t alloc_format;
 	uint32_t fd_count;
@@ -66,6 +69,8 @@ struct buffer_descriptor_t
 	    format_type(MALI_GRALLOC_FORMAT_TYPE_USAGE),
 	    name("Unnamed"),
 	    reserved_size(0),
+	    afbc_layer_stride(0),
+	    afbc_layers(1),
 	    pixel_stride(0),
 	    alloc_format(0),
 	    fd_count(1),

@@ -22,16 +22,26 @@ bool RegisteredHandlePool::add(buffer_handle_t bufferHandle)
 {
     std::lock_guard<std::mutex> lock(mutex);
     // The pool owns registration, not the allocation; freeBuffer releases it.
-    return bufPool.emplace(bufferHandle, Lease(bufferHandle, [](buffer_handle_t) {})).second;
+    return bufPool.emplace(bufferHandle, Entry{Lease(bufferHandle, [](buffer_handle_t) {}), false}).second;
 }
 
 native_handle_t* RegisteredHandlePool::remove(void* buffer,
-        const std::function<bool(buffer_handle_t)> &canRemove)
+        const std::function<bool(buffer_handle_t)> &prepare,
+        const std::function<bool(buffer_handle_t)> &release)
 {
     auto bufferHandle = static_cast<native_handle_t*>(buffer);
     std::lock_guard<std::mutex> lock(mutex);
     auto it = bufPool.find(bufferHandle);
-    if (it == bufPool.end() || it->second.use_count() != 1 || !canRemove(bufferHandle))
+    if (it == bufPool.end() || it->second.lease.use_count() != 1)
+        return nullptr;
+    if (!it->second.retiring) {
+        if (!prepare(bufferHandle))
+            return nullptr;
+        // After teardown starts, a failed release may have unmapped some
+        // planes. Keep the registration for freeBuffer retry, not access.
+        it->second.retiring = true;
+    }
+    if (!release(bufferHandle))
         return nullptr;
     bufPool.erase(it);
     return bufferHandle;
@@ -42,7 +52,7 @@ RegisteredHandlePool::Lease RegisteredHandlePool::get(const void* buffer)
     auto bufferHandle = static_cast<buffer_handle_t>(buffer);
     std::lock_guard<std::mutex> lock(mutex);
     auto it = bufPool.find(bufferHandle);
-    return it == bufPool.end() ? Lease{} : it->second;
+    return it == bufPool.end() || it->second.retiring ? Lease{} : it->second.lease;
 }
 
 void RegisteredHandlePool::for_each(std::function<void(const buffer_handle_t &)> fn)
@@ -52,7 +62,8 @@ void RegisteredHandlePool::for_each(std::function<void(const buffer_handle_t &)>
         std::lock_guard<std::mutex> lock(mutex);
         snapshot.reserve(bufPool.size());
         for (const auto &entry : bufPool)
-            snapshot.push_back(entry.second);
+            if (!entry.second.retiring)
+                snapshot.push_back(entry.second.lease);
     }
     for (const auto &lease : snapshot)
         fn(lease.get());

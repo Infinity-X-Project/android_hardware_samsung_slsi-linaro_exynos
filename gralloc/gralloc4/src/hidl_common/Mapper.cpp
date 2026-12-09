@@ -59,6 +59,81 @@ namespace common {
 // Process-local serialization only; shared metadata wire ABI is unchanged.
 static std::mutex &metadata_mutex = *new std::mutex;
 
+/* An unpublished clone has no client to retry freeBuffer. Reserve ownership
+ * before mapping; retry failed cleanup on subsequent imports/frees. Bound
+ * retained failures and refuse new imports rather than losing a live mapping.
+ * Slots are process-local and never part of either handle wire layout.
+ */
+class UnpublishedImports
+{
+	struct Slot {
+		bool reserved = false;
+		native_handle_t *pending = nullptr;
+	};
+	static constexpr int kSlots = 32;
+	std::mutex lock;
+	Slot slots[kSlots];
+
+	static bool cleanup(native_handle_t *handle)
+	{
+		auto *hnd = static_cast<private_handle_t *>(handle);
+		if (mali_gralloc_ion_unmap(hnd) != 0 || free_exynos_ion_handles(hnd) != 0)
+			return false;
+		if (hnd->attr_base)
+		{
+			if (munmap(hnd->attr_base, hnd->attr_size) != 0)
+				return false;
+			hnd->attr_base = nullptr;
+		}
+		native_handle_close(handle);
+		native_handle_delete(handle);
+		return true;
+	}
+
+	void retryLocked()
+	{
+		for (auto &slot : slots)
+			if (slot.pending && cleanup(slot.pending))
+				slot.pending = nullptr;
+	}
+
+public:
+	int reserve()
+	{
+		std::lock_guard<std::mutex> guard(lock);
+		retryLocked();
+		for (int i = 0; i < kSlots; ++i)
+		{
+			if (!slots[i].reserved && !slots[i].pending)
+			{
+				slots[i].reserved = true;
+				return i;
+			}
+		}
+		return -1;
+	}
+
+	void finish(int index, native_handle_t *failed)
+	{
+		std::lock_guard<std::mutex> guard(lock);
+		auto &slot = slots[index];
+		if (failed && !cleanup(failed))
+		{
+			slot.pending = failed;
+			MALI_GRALLOC_LOGE("Retaining unpublished import %p for cleanup retry", failed);
+		}
+		slot.reserved = false;
+	}
+
+	void retry()
+	{
+		std::lock_guard<std::mutex> guard(lock);
+		retryLocked();
+	}
+};
+
+static UnpublishedImports &unpublished_imports = *new UnpublishedImports;
+
 /*
  * Translates the register buffer API into existing gralloc implementation
  *
@@ -206,7 +281,7 @@ static Error lockBuffer(buffer_handle_t bufferHandle,
 
 	void* data = nullptr;
 	if (mali_gralloc_lock(bufferHandle, cpuUsage, accessRegion.left, accessRegion.top, accessRegion.width,
-	                      accessRegion.height, &data) < 0)
+	                      accessRegion.height, &data) != 0)
 	{
 		return Error::BAD_VALUE;
 	}
@@ -362,12 +437,19 @@ void importBuffer(const hidl_handle& rawHandle, IMapper::importBuffer_cb hidl_cb
 	}
 #endif
 
-	const Error error = registerBuffer(bufferHandle);
-	if (error != Error::NONE)
+	const int cleanupSlot = unpublished_imports.reserve();
+	if (cleanupSlot < 0)
 	{
 		native_handle_close(bufferHandle);
 		native_handle_delete(bufferHandle);
+		hidl_cb(Error::NO_RESOURCES, nullptr);
+		return;
+	}
 
+	const Error error = registerBuffer(bufferHandle);
+	if (error != Error::NONE)
+	{
+		unpublished_imports.finish(cleanupSlot, bufferHandle);
 		hidl_cb(error, nullptr);
 		return;
 	}
@@ -378,9 +460,7 @@ void importBuffer(const hidl_handle& rawHandle, IMapper::importBuffer_cb hidl_cb
 	if (private_handle->attr_base == MAP_FAILED)
 	{
 		private_handle->attr_base = nullptr;
-		unregisterBuffer(bufferHandle);
-		native_handle_close(bufferHandle);
-		native_handle_delete(bufferHandle);
+		unpublished_imports.finish(cleanupSlot, bufferHandle);
 		hidl_cb(Error::NO_RESOURCES, nullptr);
 		return;
 	}
@@ -393,24 +473,32 @@ void importBuffer(const hidl_handle& rawHandle, IMapper::importBuffer_cb hidl_cb
 		 */
 		MALI_GRALLOC_LOGE("Handle %p has already been imported; potential fd leaking",
 		       bufferHandle);
-		unregisterBuffer(bufferHandle);
-		native_handle_close(bufferHandle);
-		native_handle_delete(bufferHandle);
+		unpublished_imports.finish(cleanupSlot, bufferHandle);
 
 		hidl_cb(Error::NO_RESOURCES, nullptr);
 		return;
 	}
 
+	unpublished_imports.finish(cleanupSlot, nullptr);
 	hidl_cb(Error::NONE, bufferHandle);
 }
 
 Error freeBuffer(void* buffer)
 {
+	unpublished_imports.retry();
 	native_handle_t * const bufferHandle = gRegisteredHandles->remove(buffer, [](buffer_handle_t handle) {
 		if (private_handle_t::validate(handle) < 0)
 			return false;
 		auto hnd = static_cast<const private_handle_t *>(handle);
-		return !mali_gralloc_ion_cpu_access_active(hnd);
+		if (hnd->allocating_pid == getpid() || hnd->remote_pid != getpid() ||
+		    hnd->ref_count != 1)
+			return false;
+		if (mali_gralloc_ion_prepare_free(const_cast<private_handle_t *>(hnd)) != 0)
+			return false;
+		return true;
+	}, [](buffer_handle_t handle) {
+		/* Failed teardown remains registered but inaccessible until retry. */
+		return unregisterBuffer(handle) == Error::NONE;
 	});
 	if (!bufferHandle)
 	{
@@ -418,21 +506,8 @@ Error freeBuffer(void* buffer)
 		return Error::BAD_BUFFER;
 	}
 
-	{
-		auto *private_handle = static_cast<private_handle_t *>(bufferHandle);
-		int ret = munmap(private_handle->attr_base, private_handle->attr_size);
-		if (ret < 0)
-		{
-			MALI_GRALLOC_LOGW("munmap: %s", strerror(errno));
-		}
-		private_handle->attr_base = nullptr;
-	}
-
-	const Error status = unregisterBuffer(bufferHandle);
-	if (status != Error::NONE)
-	{
-		return status;
-	}
+	// unregisterBuffer releases the process-local mappings before the
+	// pool erases its registration. Only the cloned FD/handle remain.
 
 	native_handle_close(bufferHandle);
 	native_handle_delete(bufferHandle);

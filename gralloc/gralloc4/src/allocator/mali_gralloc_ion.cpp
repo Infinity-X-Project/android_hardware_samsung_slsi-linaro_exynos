@@ -31,8 +31,11 @@
 #include <climits>
 #include <map>
 #include <memory>
+#include <new>
 #include <mutex>
 #include <sys/ioctl.h>
+#include <sys/stat.h>
+#include <utility>
 
 #include <hardware/hardware.h>
 #include <hardware/gralloc1.h>
@@ -48,6 +51,7 @@
 #include "core/mali_gralloc_bufferallocation.h"
 
 #include "mali_gralloc_ion.h"
+#include "mali_gralloc_shared_memory.h"
 
 #define INIT_ZERO(obj) (memset(&(obj), 0, sizeof((obj))))
 
@@ -365,7 +369,12 @@ int mali_gralloc_ion_sync_end(const private_handle_t * const hnd,
 }
 
 
-/* CPU-access accounting is local to an imported handle, never serialized on the wire. */
+/* Each handle retains its own mapping and END state. Across aliases in
+ * this process, serialize CPU access to the same DMA-BUF backing. */
+using CpuBacking = std::pair<dev_t, ino_t>;
+struct CpuAccessState;
+static std::mutex &cpu_backing_lock = *new std::mutex;
+static auto &cpu_backing_owners = *new std::map<CpuBacking, std::map<CpuAccessState *, int>>;
 struct CpuAccessState
 {
 	std::mutex lock;
@@ -373,7 +382,74 @@ struct CpuAccessState
 	int direction = 0;
 	unsigned int readers = 0;
 	bool active = false;
+	bool quarantined = false;
+	std::vector<CpuBacking> backing;
 };
+
+/* Caller holds the per-handle state lock. Reserve all unique backing
+ * objects atomically before issuing any START. FD numbers are not identity.
+ * Distinct imports may read concurrently, but a writer must have exclusive
+ * ownership. Pending cleanup blocks new access even for a reader.
+ */
+static int reserve_cpu_backing(const private_handle_t *hnd, CpuAccessState &state,
+                               int direction)
+{
+	std::vector<CpuBacking> keys;
+	for (int i = 0; i < hnd->fd_count; ++i) {
+		struct stat st = {};
+		if (fstat(hnd->fds[i], &st) != 0)
+			return -errno;
+		keys.emplace_back(st.st_dev, st.st_ino);
+	}
+	std::lock_guard<std::mutex> guard(cpu_backing_lock);
+	for (const auto &key : keys) {
+		auto it = cpu_backing_owners.find(key);
+		if (it == cpu_backing_owners.end())
+			continue;
+		for (const auto &owner : it->second)
+			if (owner.first != &state &&
+			    (owner.second != ION_SYNC_READ || direction != ION_SYNC_READ))
+				return -EBUSY;
+	}
+	for (const auto &key : keys)
+		cpu_backing_owners[key][&state] = direction;
+	state.backing = std::move(keys);
+	return 0;
+}
+
+static void release_cpu_backing(CpuAccessState &state)
+{
+	std::lock_guard<std::mutex> guard(cpu_backing_lock);
+	for (const auto &key : state.backing) {
+		auto it = cpu_backing_owners.find(key);
+		if (it != cpu_backing_owners.end()) {
+			it->second.erase(&state);
+			if (it->second.empty())
+				cpu_backing_owners.erase(it);
+		}
+	}
+	state.backing.clear();
+	state.quarantined = false;
+}
+
+static void set_cpu_backing_direction(CpuAccessState &state, int direction)
+{
+	std::lock_guard<std::mutex> guard(cpu_backing_lock);
+	for (const auto &key : state.backing) {
+		auto it = cpu_backing_owners.find(key);
+		if (it == cpu_backing_owners.end())
+			continue;
+		auto owner = it->second.find(&state);
+		if (owner != it->second.end())
+			owner->second = direction;
+	}
+}
+
+static void quarantine_cpu_backing(CpuAccessState &state)
+{
+	set_cpu_backing_direction(state, ION_SYNC_WRITE);
+	state.quarantined = true;
+}
 
 /* Mapper clients may release handles from static destructors. */
 static std::mutex &cpu_access_registry_lock = *new std::mutex;
@@ -405,11 +481,14 @@ static int finish_cpu_access(private_handle_t *hnd, CpuAccessState &state, int c
 	}
 	if (!state.planes)
 	{
+		release_cpu_backing(state);
 		state.active = false;
 		state.readers = 0;
 		state.direction = 0;
 		hnd->cpu_read = 0;
 		hnd->cpu_write = 0;
+	} else if (first_error) {
+		quarantine_cpu_backing(state);
 	}
 	return first_error;
 }
@@ -426,7 +505,7 @@ int mali_gralloc_ion_cpu_access(private_handle_t *hnd, bool read, bool write, bo
 	const int direction = (read ? ION_SYNC_READ : 0) | (write ? ION_SYNC_WRITE : 0);
 	if (start && state->active)
 	{
-		if (state->direction != ION_SYNC_READ || direction != ION_SYNC_READ ||
+		if (state->quarantined || state->direction != ION_SYNC_READ || direction != ION_SYNC_READ ||
 		    state->readers == UINT_MAX || state->readers == 0 ||
 		    state->planes != ((1U << hnd->fd_count) - 1))
 			return -EBUSY;
@@ -440,6 +519,7 @@ int mali_gralloc_ion_cpu_access(private_handle_t *hnd, bool read, bool write, bo
 	}
 	if (!start && !state->planes)
 	{
+		release_cpu_backing(*state);
 		state->active = false;
 		state->readers = 0;
 		state->direction = 0;
@@ -462,6 +542,9 @@ int mali_gralloc_ion_cpu_access(private_handle_t *hnd, bool read, bool write, bo
 	}
 	if (!start)
 		return 0;
+	const int backing_status = reserve_cpu_backing(hnd, *state, direction);
+	if (backing_status)
+		return backing_status;
 	state->direction = direction;
 	for (int i = 0; i < hnd->fd_count; ++i)
 	{
@@ -501,6 +584,11 @@ int mali_gralloc_ion_refresh_cpu_access(private_handle_t *hnd)
 	ion_device *dev = ion_device::get();
 	if (!dev)
 		return -ENODEV;
+	// A refresh performs END/START, so it must exclude alias readers
+	// as well as writers throughout the cache transition.
+	const int backing_status = reserve_cpu_backing(hnd, *state, ION_SYNC_WRITE);
+	if (backing_status)
+		return backing_status;
 	int first_error = 0;
 	for (int i = 0; i < hnd->fd_count; ++i)
 	{
@@ -525,6 +613,12 @@ int mali_gralloc_ion_refresh_cpu_access(private_handle_t *hnd)
 		else if (!first_error)
 			first_error = ret < 0 ? ret : -EIO;
 	}
+	if (first_error)
+		quarantine_cpu_backing(*state);
+	else {
+		set_cpu_backing_direction(*state, state->direction);
+		state->quarantined = false;
+	}
 	return first_error;
 }
 
@@ -540,6 +634,31 @@ bool mali_gralloc_ion_cpu_access_active(const private_handle_t *hnd)
 	}
 	std::lock_guard<std::mutex> guard(state->lock);
 	return state->active;
+}
+
+/* Called with an exclusive mapper registration (no outstanding leases).
+ * A failed START rollback can leave pending ENDs without a logical lock.
+ * Retry those ENDs before discarding the handle and its DMA-BUF references.
+ */
+int mali_gralloc_ion_prepare_free(private_handle_t *hnd)
+{
+	std::shared_ptr<CpuAccessState> state;
+	{
+		std::lock_guard<std::mutex> guard(cpu_access_registry_lock);
+		auto it = cpu_access_registry.find(hnd);
+		if (it == cpu_access_registry.end())
+			return 0;
+		state = it->second;
+	}
+	std::lock_guard<std::mutex> guard(state->lock);
+	if (state->active)
+		return -EBUSY;
+	if (!state->planes)
+		return 0;
+	ion_device *dev = ion_device::get();
+	if (!dev)
+		return -ENODEV;
+	return finish_cpu_access(hnd, *state, dev->client());
 }
 
 static void forget_cpu_access(private_handle_t *hnd)
@@ -562,26 +681,94 @@ static void forget_cpu_access(private_handle_t *hnd)
 	}
 }
 
-void mali_gralloc_ion_free(private_handle_t * const hnd)
+/* Every ION allocation reserves its cleanup record before acquiring FDs.
+ * Failed disposal has no client to retry it: retain the exact handle and
+ * retry on later allocation calls. No extra fields in the wire ABI.
+ */
+struct AllocatorCleanupRecord
 {
-	forget_cpu_access(hnd);
-	for (int i = 0; i < hnd->fd_count; i++)
-	{
-		void* mapped_addr = reinterpret_cast<void*>(hnd->bases[i]);
+	private_handle_t *handle = nullptr;
+	bool pending = false;
+	AllocatorCleanupRecord *next = nullptr;
+};
 
-		/* Buffer might be unregistered already so we need to assure we have a valid handle */
-		if (mapped_addr != nullptr)
-		{
-			if (munmap(mapped_addr, hnd->alloc_sizes[i]) != 0)
-			{
-				/* TODO: more detailed error logs */
-				MALI_GRALLOC_LOGE("Failed to munmap handle %p", hnd);
-			}
-		}
-		close(hnd->fds[i]);
-		hnd->fds[i] = -1;
-		hnd->bases[i] = 0;
+static std::mutex &allocator_cleanup_lock = *new std::mutex;
+static AllocatorCleanupRecord *allocator_cleanup_records = nullptr;
+
+static int destroy_allocator_handle(private_handle_t *hnd)
+{
+	int ret = mali_gralloc_ion_unmap(hnd);
+	if (ret)
+		return ret;
+	ret = free_exynos_ion_handles(hnd);
+	if (ret)
+		return ret;
+	if (hnd->attr_base)
+	{
+		if (munmap(hnd->attr_base, hnd->attr_size) != 0)
+			return -errno;
+		hnd->attr_base = nullptr;
 	}
+	for (int i = 0; i < hnd->fd_count; ++i)
+	{
+		if (hnd->fds[i] >= 0)
+			close(hnd->fds[i]);
+		hnd->fds[i] = -1;
+	}
+	gralloc_shared_memory_free(hnd);
+	delete hnd;
+	return 0;
+}
+
+/* Caller holds allocator_cleanup_lock. Never discard a failed record. */
+static bool retry_allocator_cleanup_locked()
+{
+	bool drained = true;
+	for (auto **link = &allocator_cleanup_records; *link;)
+	{
+		auto *record = *link;
+		if (record->pending)
+		{
+			if (destroy_allocator_handle(record->handle) == 0)
+			{
+				*link = record->next;
+				delete record;
+				continue;
+			}
+			drained = false;
+		}
+		link = &record->next;
+	}
+	return drained;
+}
+
+int mali_gralloc_ion_free(private_handle_t *hnd)
+{
+	std::lock_guard<std::mutex> guard(allocator_cleanup_lock);
+	/* Do not retry this handle through the list before checking ownership. */
+	for (auto **link = &allocator_cleanup_records; *link; link = &(*link)->next)
+	{
+		auto *record = *link;
+		if (record->handle != hnd)
+			continue;
+		if (record->pending)
+			return -EINVAL;
+		const int ret = destroy_allocator_handle(hnd);
+		if (ret)
+		{
+			record->pending = true;
+			MALI_GRALLOC_LOGE("Retaining allocator buffer %p for cleanup retry: %d", hnd, ret);
+		}
+		else
+		{
+			*link = record->next;
+			delete record;
+		}
+		/* Ownership was consumed, even if physical cleanup was deferred. */
+		return 0;
+	}
+	/* Untracked legacy callers retain ownership on failure. */
+	return destroy_allocator_handle(hnd);
 }
 
 static void mali_gralloc_ion_free_internal(buffer_handle_t * const pHandle,
@@ -591,8 +778,11 @@ static void mali_gralloc_ion_free_internal(buffer_handle_t * const pHandle,
 	{
 		if (pHandle[i] != NULL)
 		{
-			private_handle_t * const hnd = (private_handle_t * const)pHandle[i];
-			mali_gralloc_ion_free(hnd);
+			auto *hnd = const_cast<private_handle_t *>(
+			    reinterpret_cast<const private_handle_t *>(pHandle[i]));
+			/* These handles have preallocated ownership records. */
+			if (mali_gralloc_ion_free(hnd) == 0)
+				pHandle[i] = nullptr;
 		}
 	}
 }
@@ -682,6 +872,7 @@ static int allocate_to_container(buffer_descriptor_t *bufDescriptor, uint32_t io
 			if (hfr_fds[fidx][layer] < 0)
 			{
 				MALI_GRALLOC_LOGE("ion_alloc failed from client ( %d )", dev->client());
+				err = hfr_fds[fidx][layer];
 				goto finish;
 			}
 		}
@@ -715,6 +906,44 @@ finish:
 	return err;
 }
 
+#if defined(GRALLOC_INIT_AFBC) && (GRALLOC_INIT_AFBC == 1)
+static int init_afbc_layers(unsigned char *cpu_ptr, const buffer_descriptor_t *desc,
+                            bool is_multi_plane)
+{
+	const uint64_t stride = desc->afbc_layer_stride;
+	const uint64_t size = desc->alloc_sizes[0];
+	if (!cpu_ptr || !stride || !desc->afbc_layers || size > SIZE_MAX ||
+	    desc->afbc_layers > size / stride)
+		return -EINVAL;
+
+	const plane_info_t *plane_info = desc->plane_info;
+	for (uint32_t layer = 0; layer < desc->afbc_layers; ++layer) {
+		unsigned char *base = cpu_ptr + layer * stride;
+		for (int i = 0; i < MAX_PLANES && (i == 0 || plane_info[i].byte_stride != 0); i++) {
+			const auto &plane = plane_info[i];
+			if (plane.fd_idx != 0 || plane.offset < 0 ||
+			    static_cast<uint64_t>(plane.offset) >= stride ||
+			    plane.alloc_width > INT_MAX || plane.alloc_height > INT_MAX)
+				return -EINVAL;
+			uint64_t end = stride;
+			if (i + 1 < MAX_PLANES && plane_info[i + 1].byte_stride != 0) {
+				const auto &next = plane_info[i + 1];
+				if (next.fd_idx != 0 || next.offset <= plane.offset ||
+				    static_cast<uint64_t>(next.offset) >= stride)
+					return -EINVAL;
+				end = next.offset;
+			}
+			const int status = init_afbc(base + plane.offset, end - plane.offset,
+			                             desc->alloc_format, is_multi_plane,
+			                             plane.alloc_width, plane.alloc_height);
+			if (status)
+				return status;
+		}
+	}
+	return 0;
+}
+#endif
+
 /*
  *  Allocates ION buffers
  *
@@ -732,14 +961,18 @@ int mali_gralloc_ion_allocate(const gralloc_buffer_descriptor_t *descriptors,
 {
 	GRALLOC_UNUSED(shared_backend);
 
+	{
+		std::lock_guard<std::mutex> guard(allocator_cleanup_lock);
+		if (!retry_allocator_cleanup_locked())
+			return -EIO;
+	}
+
 	static int support_protected = 1;
-	unsigned int priv_heap_flag = 0;
 	unsigned char *cpu_ptr = NULL;
 	uint64_t usage;
 	uint32_t i, max_buffer_index = 0;
 	unsigned int ion_flags = 0;
 	int min_pgsz = 0;
-	int fds[5] = {-1, -1, -1, -1, -1};
 
 	ion_device *dev = ion_device::get();
 	if (!dev)
@@ -750,6 +983,25 @@ int mali_gralloc_ion_allocate(const gralloc_buffer_descriptor_t *descriptors,
 	for (i = 0; i < numDescriptors; i++)
 	{
 		buffer_descriptor_t *bufDescriptor = (buffer_descriptor_t *)(descriptors[i]);
+		unsigned int priv_heap_flag = 0;
+		int fds[5] = {-1, -1, -1, -1, -1};
+		if (!bufDescriptor || bufDescriptor->fd_count <= 0 ||
+		    bufDescriptor->fd_count > MAX_PLANES) {
+			mali_gralloc_ion_free_internal(pHandle, i);
+			return -EINVAL;
+		}
+		for (uint32_t plane = 0; plane < bufDescriptor->fd_count; ++plane) {
+			if (!bufDescriptor->alloc_sizes[plane] || bufDescriptor->alloc_sizes[plane] > SIZE_MAX) {
+				mali_gralloc_ion_free_internal(pHandle, i);
+				return -EINVAL;
+			}
+		}
+		std::unique_ptr<AllocatorCleanupRecord> cleanup(new (std::nothrow) AllocatorCleanupRecord);
+		if (!cleanup)
+		{
+			mali_gralloc_ion_free_internal(pHandle, i);
+			return -ENOMEM;
+		}
 		usage = bufDescriptor->consumer_usage | bufDescriptor->producer_usage;
 
 		ion_flags = 0;
@@ -767,10 +1019,10 @@ int mali_gralloc_ion_allocate(const gralloc_buffer_descriptor_t *descriptors,
 		{
 			priv_heap_flag |= private_handle_t::PRIV_FLAGS_USES_HFR_MODE;
 
-			if (0 > allocate_to_container(bufDescriptor, ion_flags, &min_pgsz, fds))
+			if (allocate_to_container(bufDescriptor, ion_flags, &min_pgsz, fds) != 0)
 			{
 				MALI_GRALLOC_LOGE("allocate to container failed");
-				mali_gralloc_ion_free_internal(pHandle, numDescriptors);
+				mali_gralloc_ion_free_internal(pHandle, i);
 				return -1;
 			}
 		}
@@ -790,14 +1042,14 @@ int mali_gralloc_ion_allocate(const gralloc_buffer_descriptor_t *descriptors,
 					}
 
 					/* need to free already allocated memory. not just this one */
-					mali_gralloc_ion_free_internal(pHandle, numDescriptors);
+					mali_gralloc_ion_free_internal(pHandle, i);
 
 					return -1;
 				}
 			}
 		}
 
-		private_handle_t *hnd = new private_handle_t(
+		private_handle_t *hnd = new (std::nothrow) private_handle_t(
 		    priv_heap_flag,
 		    bufDescriptor->alloc_sizes,
 		    bufDescriptor->consumer_usage, bufDescriptor->producer_usage,
@@ -816,10 +1068,16 @@ int mali_gralloc_ion_allocate(const gralloc_buffer_descriptor_t *descriptors,
 				close(fds[j]);
 			}
 
-			mali_gralloc_ion_free_internal(pHandle, numDescriptors);
+			mali_gralloc_ion_free_internal(pHandle, i);
 			return -1;
 		}
 
+		{
+			std::lock_guard<std::mutex> guard(allocator_cleanup_lock);
+			cleanup->handle = hnd;
+			cleanup->next = allocator_cleanup_records;
+			allocator_cleanup_records = cleanup.release();
+		}
 		pHandle[i] = hnd;
 	}
 
@@ -845,32 +1103,26 @@ int mali_gralloc_ion_allocate(const gralloc_buffer_descriptor_t *descriptors,
 				return -1;
 			}
 
-			if (mali_gralloc_ion_sync_start(hnd, true, true) != 0)
-			{
-				munmap(cpu_ptr, bufDescriptor->alloc_sizes[0]);
-				mali_gralloc_ion_free_internal(pHandle, numDescriptors);
-				return -1;
-			}
-
-			/* For separated plane YUV, there is a header to initialise per plane. */
-			const plane_info_t *plane_info = bufDescriptor->plane_info;
-			const bool is_multi_plane = hnd->is_multi_plane();
-			for (int i = 0; i < MAX_PLANES && (i == 0 || plane_info[i].byte_stride != 0); i++)
-			{
-				init_afbc(cpu_ptr + plane_info[i].offset,
-				          bufDescriptor->alloc_format,
-				          is_multi_plane,
-				          plane_info[i].alloc_width,
-				          plane_info[i].alloc_height);
-			}
-
-			const int sync_status = mali_gralloc_ion_sync_end(hnd, true, true);
-			munmap(cpu_ptr, bufDescriptor->alloc_sizes[0]);
-			if (sync_status != 0)
+			hnd->bases[0] = reinterpret_cast<uintptr_t>(cpu_ptr);
+			if (mali_gralloc_ion_cpu_access(hnd, true, true, true) != 0)
 			{
 				mali_gralloc_ion_free_internal(pHandle, numDescriptors);
 				return -1;
 			}
+
+			const int init_status = init_afbc_layers(cpu_ptr, bufDescriptor, hnd->is_multi_plane());
+
+			const int sync_status = mali_gralloc_ion_cpu_access(hnd, true, true, false);
+			/* Keep both the mapping and pending END ownership on sync failure. */
+			const int unmap_status = sync_status ? sync_status : munmap(cpu_ptr, bufDescriptor->alloc_sizes[0]);
+			if (!unmap_status)
+				hnd->bases[0] = 0;
+			if (init_status != 0 || sync_status != 0 || unmap_status != 0)
+			{
+				mali_gralloc_ion_free_internal(pHandle, numDescriptors);
+				return -1;
+			}
+			forget_cpu_access(hnd);
 		}
 	}
 #endif
@@ -936,8 +1188,10 @@ int mali_gralloc_ion_map(private_handle_t *hnd)
 
 			for (int cidx = 0; cidx < fidx; cidx++)
 			{
-				munmap((void*)hnd->bases[cidx], hnd->alloc_sizes[cidx]);
-				hnd->bases[cidx] = 0;
+				if (munmap((void*)hnd->bases[cidx], hnd->alloc_sizes[cidx]) == 0)
+					hnd->bases[cidx] = 0;
+				else
+					MALI_GRALLOC_LOGE("Failed to roll back mapping %d for %p", cidx, hnd);
 			}
 
 			return -err;
@@ -1004,13 +1258,19 @@ error:
 	return retval;
 }
 
-void free_exynos_ion_handles(private_handle_t *hnd)
+int free_exynos_ion_handles(private_handle_t *hnd)
 {
 	if (!hnd || hnd->fd_count <= 0 || hnd->fd_count > MAX_PLANES)
-		return;
+		return -EINVAL;
+	bool has_handles = hnd->attr_ion_handle != 0;
+	for (int idx = 0; idx < hnd->fd_count; idx++)
+		has_handles |= hnd->ion_handles[idx] != 0;
+	if (!has_handles)
+		return 0;
 	ion_device *dev = ion_device::get();
 	if (!dev)
-		return;
+		return -ENODEV;
+	int status = 0;
 
 	for (int idx = 0; idx < hnd->fd_count; idx++)
 	{
@@ -1021,6 +1281,7 @@ void free_exynos_ion_handles(private_handle_t *hnd)
 				MALI_GRALLOC_LOGE("error freeing ion_handle. ion_client(%d), ion_handle[%d](%d) format(%#" PRIx64 ")",
 				     dev->client(), idx, hnd->ion_handles[idx], hnd->alloc_format);
 				hnd->dump(__func__);
+				status = -EIO;
 			}
 			else
 			{
@@ -1036,23 +1297,26 @@ void free_exynos_ion_handles(private_handle_t *hnd)
 			MALI_GRALLOC_LOGE("error freeing attr_ion_handle. ion_client(%d), attr_ion_handle(%d)",
 			     dev->client(), hnd->attr_ion_handle);
 			hnd->dump(__func__);
+			status = -EIO;
 		}
 		else
 		{
 			hnd->attr_ion_handle = 0;
 		}
 	}
+	return status;
 }
 
 
-void mali_gralloc_ion_unmap(private_handle_t *hnd)
+int mali_gralloc_ion_unmap(private_handle_t *hnd)
 {
+	int status = mali_gralloc_ion_prepare_free(hnd);
+	if (status)
+		return status;
 	forget_cpu_access(hnd);
 	for (int i = 0; i < hnd->fd_count; i++)
 	{
 		int err = 0;
-		plane_info_t *plane = &hnd->plane_info[i];
-
 		if (hnd->bases[i])
 		{
 			err = munmap((void*)hnd->bases[i], hnd->alloc_sizes[i]);
@@ -1060,6 +1324,8 @@ void mali_gralloc_ion_unmap(private_handle_t *hnd)
 
 		if (err)
 		{
+			if (!status)
+				status = -errno;
 			MALI_GRALLOC_LOGE("Could not munmap base:%p size:%" PRIu64 " '%s'",
 					(void*)hnd->bases[i], hnd->alloc_sizes[i], strerror(errno));
 		}
@@ -1071,6 +1337,7 @@ void mali_gralloc_ion_unmap(private_handle_t *hnd)
 
 	hnd->cpu_read = 0;
 	hnd->cpu_write = 0;
+	return status;
 }
 
 void mali_gralloc_ion_close(void)

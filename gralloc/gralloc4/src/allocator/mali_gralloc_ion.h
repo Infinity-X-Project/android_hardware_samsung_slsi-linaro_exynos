@@ -24,7 +24,8 @@
 int mali_gralloc_ion_allocate_attr(private_handle_t *hnd);
 int mali_gralloc_ion_allocate(const gralloc_buffer_descriptor_t *descriptors,
                               uint32_t numDescriptors, buffer_handle_t *pHandle, bool *alloc_from_backing_store);
-void mali_gralloc_ion_free(private_handle_t * const hnd);
+/* Consumes tracked allocator handles; failed physical teardown is retained. */
+int mali_gralloc_ion_free(private_handle_t *hnd);
 int mali_gralloc_ion_sync_start(const private_handle_t * const hnd,
                                 const bool read, const bool write);
 int mali_gralloc_ion_sync_end(const private_handle_t * const hnd,
@@ -32,11 +33,12 @@ int mali_gralloc_ion_sync_end(const private_handle_t * const hnd,
 int mali_gralloc_ion_map(private_handle_t *hnd);
 int mali_gralloc_ion_refresh_cpu_access(private_handle_t *hnd);
 bool mali_gralloc_ion_cpu_access_active(const private_handle_t *hnd);
+int mali_gralloc_ion_prepare_free(private_handle_t *hnd);
 int mali_gralloc_ion_cpu_access(private_handle_t *hnd, bool read, bool write, bool start);
-void mali_gralloc_ion_unmap(private_handle_t *hnd);
+int mali_gralloc_ion_unmap(private_handle_t *hnd);
 void mali_gralloc_ion_close(void);
 int mali_gralloc_attr_allocate(void);
 int import_exynos_ion_handles(private_handle_t *hnd);
-void free_exynos_ion_handles(private_handle_t *hnd);
+int free_exynos_ion_handles(private_handle_t *hnd);
 
 #endif /* MALI_GRALLOC_ION_H_ */

@@ -17,6 +17,7 @@
  */
 
 #include <hardware/gralloc1.h>
+#include <limits.h>
 
 #include "mali_gralloc_buffer.h"
 #include "allocator/mali_gralloc_ion.h"
@@ -39,6 +40,11 @@ int mali_gralloc_reference_retain(buffer_handle_t handle)
 
 	if (hnd->allocating_pid == getpid() || hnd->remote_pid == getpid())
 	{
+		if (hnd->ref_count < 0 || hnd->ref_count == INT_MAX)
+		{
+			pthread_mutex_unlock(&s_map_lock);
+			return -EOVERFLOW;
+		}
 		hnd->ref_count++;
 		pthread_mutex_unlock(&s_map_lock);
 		return 0;
@@ -77,7 +83,7 @@ int mali_gralloc_reference_release(buffer_handle_t handle, bool canFree)
 	private_handle_t *hnd = (private_handle_t *)handle;
 	pthread_mutex_lock(&s_map_lock);
 
-	if (hnd->ref_count == 0)
+	if (hnd->ref_count <= 0)
 	{
 		MALI_GRALLOC_LOGE("Buffer %p should have already been released", handle);
 		pthread_mutex_unlock(&s_map_lock);
@@ -88,34 +94,44 @@ int mali_gralloc_reference_release(buffer_handle_t handle, bool canFree)
 	 * This if statement should be removed */
 	if (hnd->allocating_pid == getpid())
 	{
-		hnd->ref_count--;
-
-		if (hnd->ref_count == 0 && canFree)
+		if (hnd->ref_count == 1 && canFree)
 		{
-			mali_gralloc_buffer_free(handle);
+			const int status = mali_gralloc_buffer_free(handle);
+			pthread_mutex_unlock(&s_map_lock);
+			return status;
 		}
+		hnd->ref_count--;
 	}
 	else if (hnd->remote_pid == getpid()) // never unmap buffers that were not imported into this process
 	{
-		hnd->ref_count--;
-
-		if (hnd->ref_count == 0)
+		if (hnd->ref_count == 1)
 		{
-			mali_gralloc_ion_unmap(hnd);
-			free_exynos_ion_handles(hnd);
-
-			/* TODO: Make this unmapping of shared meta fd into a function? */
-			if (hnd->attr_base)
+			int status = mali_gralloc_ion_unmap(hnd);
+			if (!status)
+				status = free_exynos_ion_handles(hnd);
+			if (!status && hnd->attr_base)
 			{
-				munmap(hnd->attr_base, hnd->attr_size);
-				hnd->attr_base = nullptr;
+				if (munmap(hnd->attr_base, hnd->attr_size) != 0)
+					status = -errno;
+				else
+					hnd->attr_base = nullptr;
 			}
+			if (status)
+			{
+				// The mapper keeps this handle in retirement for cleanup retry.
+				pthread_mutex_unlock(&s_map_lock);
+				return status;
+			}
+			hnd->remote_pid = -1;
 		}
+		hnd->ref_count--;
 	}
 	else
 	{
 		MALI_GRALLOC_LOGE("Trying to unregister buffer %p from process %d that was not imported into current process: %d", hnd,
 		     hnd->remote_pid, getpid());
+		pthread_mutex_unlock(&s_map_lock);
+		return -EINVAL;
 	}
 
 	pthread_mutex_unlock(&s_map_lock);

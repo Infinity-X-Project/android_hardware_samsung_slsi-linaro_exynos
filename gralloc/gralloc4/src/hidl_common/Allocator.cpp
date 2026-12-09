@@ -155,8 +155,14 @@ void allocate(const buffer_descriptor_t &bufferDescriptor, uint32_t count, IAllo
 			 * hnd->attr_base = mmap(...);
 			 * hidl_callback(hnd); // client receives hnd->attr_base = <dangling pointer>
 			 */
-			munmap(hnd->attr_base, hnd->attr_size);
-			hnd->attr_base = 0;
+			if (munmap(hnd->attr_base, hnd->attr_size) != 0)
+			{
+				/* Keep the local pointer for the existing free path to retry. */
+				mali_gralloc_buffer_free(tmpBuffer);
+				error = Error::NO_RESOURCES;
+				break;
+			}
+			hnd->attr_base = nullptr;
 		}
 
 		int tmpStride = 0;

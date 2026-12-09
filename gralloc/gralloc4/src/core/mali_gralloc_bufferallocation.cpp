@@ -18,6 +18,8 @@
 
 #include <inttypes.h>
 #include <assert.h>
+#include <limits.h>
+#include <errno.h>
 #include <atomic>
 #include <algorithm>
 
@@ -301,16 +303,25 @@ bool get_alloc_type(const uint64_t format_ext,
  * Initialise AFBC header based on superblock layout.
  * Width and height should already be AFBC aligned.
  */
-void init_afbc(uint8_t *buf, const uint64_t alloc_format,
-               const bool is_multi_plane,
-               const int w, const int h)
+int init_afbc(uint8_t *buf, uint64_t available, const uint64_t alloc_format,
+              const bool is_multi_plane, const int w, const int h)
 {
 	const bool is_tiled = ((alloc_format & MALI_GRALLOC_INTFMT_AFBC_TILED_HEADERS)
 	                         == MALI_GRALLOC_INTFMT_AFBC_TILED_HEADERS);
-	const uint32_t n_headers = (w * h) / AFBC_PIXELS_PER_BLOCK;
-	int body_offset = n_headers * AFBC_HEADER_BUFFER_BYTES_PER_BLOCKENTRY;
-
+	if (!buf || w <= 0 || h <= 0)
+		return -EINVAL;
+	const uint64_t pixels = static_cast<uint64_t>(w) * h;
+	if (pixels % AFBC_PIXELS_PER_BLOCK)
+		return -EINVAL;
+	const uint64_t n_headers = pixels / AFBC_PIXELS_PER_BLOCK;
+	const uint64_t header_bytes = n_headers * AFBC_HEADER_BUFFER_BYTES_PER_BLOCKENTRY;
+	/* The existing alignment helper accepts int and rounds up by at most 4095. */
+	if (header_bytes > INT_MAX - 4095 || header_bytes > available)
+		return -EINVAL;
+	int body_offset = static_cast<int>(header_bytes);
 	afbc_buffer_align(is_tiled, &body_offset);
+	if (static_cast<uint64_t>(body_offset) > available)
+		return -EINVAL;
 
 	/*
 	 * Declare the AFBC header initialisation values for each superblock layout.
@@ -342,14 +353,18 @@ void init_afbc(uint8_t *buf, const uint64_t alloc_format,
 	 * Seperated plane only supports 64x4 for subsequent planes, so these must be header layout 7.
 	 */
 	const uint32_t layout = is_subsampled_yuv(base_format) && !is_multi_plane ? 1 : 0;
+	/* Layouts 1/5 encode the subsampling flag in bit 28. */
+	if (layout == 1 && static_cast<uint32_t>(body_offset) >= (1U << 28))
+		return -EOVERFLOW;
 
 	MALI_GRALLOC_LOGV("Writing AFBC header layout %d for format %" PRIx32, layout, base_format);
 
-	for (uint32_t i = 0; i < n_headers; i++)
+	for (uint64_t i = 0; i < n_headers; i++)
 	{
 		memcpy(buf, headers[layout], sizeof(headers[layout]));
 		buf += sizeof(headers[layout]);
 	}
+	return 0;
 }
 
 static int max(int a, int b)
@@ -548,7 +563,7 @@ static void update_yv12_stride(int8_t plane,
  * @param plane_info      [out]   Array of calculated information for each plane. Includes
  *                                offset, byte stride and allocation width and height.
  */
-static void calc_allocation_size(const int width,
+static int calc_allocation_size(const int width,
                                  const int height,
                                  const alloc_type_t alloc_type,
                                  const format_info_t format,
@@ -566,6 +581,8 @@ static void calc_allocation_size(const int width,
 	plane_info[0].offset = 0;
 
 	*size = 0;
+	if (format.npln == 0 || format.npln > MAX_PLANES)
+		return -EINVAL;
 	for (uint8_t plane = 0; plane < format.npln; plane++)
 	{
 		plane_info[plane].alloc_width = width;
@@ -582,15 +599,13 @@ static void calc_allocation_size(const int width,
 		/*
 		 * Calculate byte stride (per plane).
 		 */
-		if (alloc_type.is_afbc())
+		const uint64_t bits = static_cast<uint64_t>(plane_info[plane].alloc_width) *
+		    (alloc_type.is_afbc() ? format.bpp_afbc[plane] : format.bpp[plane]);
+		if (!bits || bits % 8 || bits / 8 > UINT32_MAX)
+			return -EINVAL;
+		plane_info[plane].byte_stride = bits / 8;
+		if (!alloc_type.is_afbc())
 		{
-			assert((plane_info[plane].alloc_width * format.bpp_afbc[plane]) % 8 == 0);
-			plane_info[plane].byte_stride = (plane_info[plane].alloc_width * format.bpp_afbc[plane]) / 8;
-		}
-		else
-		{
-			assert((plane_info[plane].alloc_width * format.bpp[plane]) % 8 == 0);
-			plane_info[plane].byte_stride = (plane_info[plane].alloc_width * format.bpp[plane]) / 8;
 
 			/*
 			 * Align byte stride (uncompressed allocations only).
@@ -649,8 +664,12 @@ static void calc_allocation_size(const int width,
 #endif
 			if (stride_align)
 			{
-				plane_info[plane].byte_stride = GRALLOC_ALIGN(plane_info[plane].byte_stride * format.tile_size, stride_align) / format.tile_size;
-				plane_info[plane].alloc_width = plane_info[plane].byte_stride * 8 / format.bpp[plane];
+				const uint64_t stride = GRALLOC_ALIGN(static_cast<uint64_t>(plane_info[plane].byte_stride) * format.tile_size, stride_align) / format.tile_size;
+				const uint64_t pixels = stride * 8 / format.bpp[plane];
+				if (stride > UINT32_MAX || pixels > UINT32_MAX)
+					return -EOVERFLOW;
+				plane_info[plane].byte_stride = stride;
+				plane_info[plane].alloc_width = pixels;
 			}
 
 #if REALIGN_YV12 == 1
@@ -669,53 +688,59 @@ static void calc_allocation_size(const int width,
 		}
 		MALI_GRALLOC_LOGV("Byte stride: %d", plane_info[plane].byte_stride);
 
-		const uint32_t sb_num = (plane_info[plane].alloc_width * plane_info[plane].alloc_height)
+		const uint64_t sb_num = (static_cast<uint64_t>(plane_info[plane].alloc_width) * plane_info[plane].alloc_height)
 		                      / AFBC_PIXELS_PER_BLOCK;
 
 		/*
 		 * Calculate body size (per plane).
 		 */
-		int body_size = 0;
+		uint64_t body_size = 0;
 		if (alloc_type.is_afbc())
 		{
 			const rect_t sb = get_afbc_sb_size(alloc_type, plane);
 			const int sb_bytes = GRALLOC_ALIGN((format.bpp_afbc[plane] * sb.width * sb.height) / 8, 128);
-			body_size = sb_num * sb_bytes;
+			if (__builtin_mul_overflow(sb_num, static_cast<uint64_t>(sb_bytes), &body_size))
+				return -EOVERFLOW;
+
+			if (body_size > UINT64_MAX - 4095)
+				return -EOVERFLOW;
 
 			/* When AFBC planes are stored in separate buffers and this is not the last plane,
 			   also align the body buffer to make the subsequent header aligned. */
 			if (format.npln > 1 && plane < 2)
 			{
-				afbc_buffer_align(alloc_type.is_tiled, &body_size);
+				body_size = GRALLOC_ALIGN(body_size, alloc_type.is_tiled ? 4096 : 1024);
 			}
 
 			if (alloc_type.is_frontbuffer_safe)
 			{
-				int back_buffer_size = body_size;
-				afbc_buffer_align(alloc_type.is_tiled, &back_buffer_size);
-				body_size += back_buffer_size;
+				const uint64_t back_buffer_size = GRALLOC_ALIGN(body_size, alloc_type.is_tiled ? 4096 : 1024);
+				if (__builtin_add_overflow(body_size, back_buffer_size, &body_size))
+					return -EOVERFLOW;
 			}
 		}
 		else
 		{
-			body_size = plane_info[plane].byte_stride * plane_info[plane].alloc_height;
+			body_size = static_cast<uint64_t>(plane_info[plane].byte_stride) * plane_info[plane].alloc_height;
 		}
-		MALI_GRALLOC_LOGV("Body size: %d", body_size);
+		MALI_GRALLOC_LOGV("Body size: %" PRIu64, body_size);
 
 
 		/*
 		 * Calculate header size (per plane).
 		 */
-		int header_size = 0;
+		uint64_t header_size = 0;
 		if (alloc_type.is_afbc())
 		{
 			/* As this is AFBC, calculate header size for this plane.
 			 * Always align the header, which will make the body buffer aligned.
 			 */
+			if (sb_num > (INT_MAX - 4095) / AFBC_HEADER_BUFFER_BYTES_PER_BLOCKENTRY)
+				return -EOVERFLOW;
 			header_size = sb_num * AFBC_HEADER_BUFFER_BYTES_PER_BLOCKENTRY;
-			afbc_buffer_align(alloc_type.is_tiled, &header_size);
+			header_size = GRALLOC_ALIGN(header_size, alloc_type.is_tiled ? 4096 : 1024);
 		}
-		MALI_GRALLOC_LOGV("AFBC Header size: %d", header_size);
+		MALI_GRALLOC_LOGV("AFBC Header size: %" PRIu64, header_size);
 
 		/*
 		 * Set offset for separate chroma planes.
@@ -729,10 +754,13 @@ static void calc_allocation_size(const int width,
 		 * Set overall size.
 		 * Size must be updated after offset.
 		 */
-		*size += body_size + header_size;
+		if (__builtin_add_overflow(*size, body_size, size) ||
+		    __builtin_add_overflow(*size, header_size, size) || *size > INT64_MAX)
+			return -EOVERFLOW;
 		plane_info[plane].size = (*size);
 		MALI_GRALLOC_LOGV("size=%" PRIu64, *size);
 	}
+	return 0;
 }
 
 
@@ -825,11 +853,9 @@ static int panfrost_planar_width_align(uint64_t usage, int base)
 static int prepare_descriptor_exynos_formats(
 		buffer_descriptor_t *bufDescriptor)
 {
-	size_t sizes[3] = {0, 0, 0};
-
 	int fd_count = 1;
-	int w = bufDescriptor->width;
-	int h = bufDescriptor->height;
+	int64_t w = bufDescriptor->width;
+	int64_t h = bufDescriptor->height;
 	uint64_t usage = bufDescriptor->producer_usage | bufDescriptor->consumer_usage;
 	int plane_count = 2;
 	int format = MALI_GRALLOC_INTFMT_FMT_MASK & bufDescriptor->alloc_format;
@@ -997,7 +1023,13 @@ static int prepare_descriptor_exynos_formats(
 			return -1;
 	}
 
+	if (plane_count < 1 || plane_count > MAX_PLANES)
+		return -EINVAL;
 	plane_info_t *plane = bufDescriptor->plane_info;
+	for (int i = 0; i < plane_count; ++i)
+		if (!plane[i].size || !plane[i].byte_stride || !plane[i].alloc_width ||
+		    !plane[i].alloc_height || plane[i].fd_idx >= static_cast<uint32_t>(fd_count))
+			return -EINVAL;
 
 	for (int fidx = 0; fidx < fd_count; fidx++)
 	{
@@ -1005,16 +1037,18 @@ static int prepare_descriptor_exynos_formats(
 
 		for (int pidx = 0; pidx < plane_count; pidx++)
 		{
-			if (plane[pidx].fd_idx == fidx)
+			if (plane[pidx].fd_idx == static_cast<uint32_t>(fidx))
 			{
-				size += plane[pidx].size;
+				if (__builtin_add_overflow(size, plane[pidx].size, &size))
+					return -EOVERFLOW;
 			}
 		}
 
 		/* TODO: is there a need to check the condition for padding like in older gralloc? */
 		/* Add MSCL_EXT_SIZE */
 		/* MSCL_EXT_SIZE + MSCL_EXT_SIZE/2 + ext_size */
-		size += 1024;
+		if (__builtin_add_overflow(size, UINT64_C(1024), &size))
+			return -EOVERFLOW;
 
 		size = size < SZ_4K ? SZ_4K : size;
 
@@ -1032,6 +1066,22 @@ int mali_gralloc_derive_format_and_size(buffer_descriptor_t * const bufDescripto
 {
 	alloc_type_t alloc_type{};
 	int err;
+
+	/* Descriptor requests may be reused by the allocator. Recompute all
+	 * derived plane state rather than retaining a previous format layout. */
+	memset(bufDescriptor->plane_info, 0, sizeof(bufDescriptor->plane_info));
+	memset(bufDescriptor->alloc_sizes, 0, sizeof(bufDescriptor->alloc_sizes));
+	bufDescriptor->fd_count = 1;
+	bufDescriptor->plane_count = 1;
+	bufDescriptor->afbc_layer_stride = 0;
+	bufDescriptor->afbc_layers = 1;
+
+	/* Format selection consumes a signed pixel count and dimension adjustment
+	 * can add 32 pixels, then align to 16. Validate before either operation. */
+	if (!bufDescriptor->width || !bufDescriptor->height || !bufDescriptor->layer_count ||
+	    bufDescriptor->width > INT_MAX - 64 || bufDescriptor->height > INT_MAX - 64 ||
+	    static_cast<uint64_t>(bufDescriptor->width) * bufDescriptor->height > INT_MAX)
+		return -EINVAL;
 
 	int alloc_width = bufDescriptor->width;
 	int alloc_height = bufDescriptor->height;
@@ -1075,7 +1125,9 @@ int mali_gralloc_derive_format_and_size(buffer_descriptor_t * const bufDescripto
 
 	if (is_exynos_format(bufDescriptor->alloc_format))
 	{
-		prepare_descriptor_exynos_formats(bufDescriptor);
+		err = prepare_descriptor_exynos_formats(bufDescriptor);
+		if (err)
+			return err;
 	}
 	else
 	{
@@ -1091,7 +1143,7 @@ int mali_gralloc_derive_format_and_size(buffer_descriptor_t * const bufDescripto
 		                               &alloc_height);
 
 		/* Obtain buffer size and plane information. */
-		calc_allocation_size(alloc_width,
+		err = calc_allocation_size(alloc_width,
 		                     alloc_height,
 		                     alloc_type,
 		                     formats[format_idx],
@@ -1099,8 +1151,14 @@ int mali_gralloc_derive_format_and_size(buffer_descriptor_t * const bufDescripto
 		                     &bufDescriptor->pixel_stride,
 		                     &bufDescriptor->alloc_sizes[0],
 		                     bufDescriptor->plane_info);
+		if (err)
+			return err;
+		bufDescriptor->plane_count = formats[format_idx].npln;
 	}
 
+	if (bufDescriptor->plane_info[0].alloc_width > INT_MAX ||
+	    bufDescriptor->plane_info[0].byte_stride > INT_MAX)
+		return -EOVERFLOW;
 	/* Set pixel stride differently for RAW formats */
 	switch (MALI_GRALLOC_INTFMT_FMT_MASK & bufDescriptor->alloc_format)
 	{
@@ -1120,10 +1178,17 @@ int mali_gralloc_derive_format_and_size(buffer_descriptor_t * const bufDescripto
 	 * AFBC specification v3.4, section 2.15: "Alignment requirements").
 	 * Also update the buffer size to accommodate all layers.
 	 */
-	if (bufDescriptor->layer_count > 1 && ~usage & GRALLOC_USAGE_HFR_MODE)
+	if (bufDescriptor->alloc_format & MALI_GRALLOC_INTFMT_AFBCENABLE_MASK)
+		bufDescriptor->afbc_layer_stride = bufDescriptor->alloc_sizes[0];
+	if (bufDescriptor->layer_count > 1 && !(usage & GRALLOC_USAGE_HFR_MODE))
 	{
+		/* The existing multilayer layout has a single backing-store stride. */
+		if (bufDescriptor->fd_count != 1)
+			return -EINVAL;
 		if (bufDescriptor->alloc_format & MALI_GRALLOC_INTFMT_AFBCENABLE_MASK)
 		{
+			if (bufDescriptor->alloc_sizes[0] > UINT64_MAX - 4095)
+				return -EOVERFLOW;
 			if (bufDescriptor->alloc_format & MALI_GRALLOC_INTFMT_AFBC_TILED_HEADERS)
 			{
 				bufDescriptor->alloc_sizes[0] = GRALLOC_ALIGN(bufDescriptor->alloc_sizes[0], 4096);
@@ -1132,31 +1197,48 @@ int mali_gralloc_derive_format_and_size(buffer_descriptor_t * const bufDescripto
 			{
 				bufDescriptor->alloc_sizes[0] = GRALLOC_ALIGN(bufDescriptor->alloc_sizes[0], 128);
 			}
+			/* Preserve the exact per-layer extent before multiplying or padding. */
+			bufDescriptor->afbc_layer_stride = bufDescriptor->alloc_sizes[0];
+			bufDescriptor->afbc_layers = bufDescriptor->layer_count;
 		}
 
-		bufDescriptor->alloc_sizes[0] *= bufDescriptor->layer_count;
+		if (__builtin_mul_overflow(bufDescriptor->alloc_sizes[0],
+		    static_cast<uint64_t>(bufDescriptor->layer_count), &bufDescriptor->alloc_sizes[0]))
+			return -EOVERFLOW;
 	}
 
 	/* MFC requires EXT_SIZE padding */
-	bufDescriptor->alloc_sizes[0] += EXT_SIZE;
+	uint64_t padding = EXT_SIZE;
 
 	if (bufDescriptor->width % MSCL_ALIGN)
 	{
-		bufDescriptor->alloc_sizes[0] += MSCL_EXT_SIZE;
+		padding += MSCL_EXT_SIZE;
 	}
 
 	if(usage == (GRALLOC1_CONSUMER_USAGE_CAMERA | GRALLOC1_PRODUCER_USAGE_CAMERA))
 	{
-		bufDescriptor->alloc_sizes[0] += (alloc_width*alloc_height);
+		padding += static_cast<uint64_t>(alloc_width) * alloc_height;
 	}
 
 #if defined(JPEG_WA_ENABLED)
 /*alloc extra 300K size for BLOB format to support thumbnailhistogram feature*/
 	if (bufDescriptor->hal_format == HAL_PIXEL_FORMAT_BLOB)
 	{
-		bufDescriptor->alloc_sizes[0] += (300 * SIZE_1K);
+		padding += (300 * SIZE_1K);
 	}
 #endif
+	if (__builtin_add_overflow(bufDescriptor->alloc_sizes[0], padding, &bufDescriptor->alloc_sizes[0]))
+		return -EOVERFLOW;
+	for (uint32_t i = 0; i < bufDescriptor->fd_count; ++i)
+	{
+		if (!bufDescriptor->alloc_sizes[i] || bufDescriptor->alloc_sizes[i] > SIZE_MAX)
+			return -EOVERFLOW;
+#ifdef GRALLOC_LEGACY_V3_HANDLE
+		/* The V3 transport stores the backing sizes in 32-bit fields. */
+		if (bufDescriptor->alloc_sizes[i] > UINT32_MAX)
+			return -EOVERFLOW;
+#endif
+	}
 	return 0;
 }
 
@@ -1244,13 +1326,7 @@ int mali_gralloc_buffer_free(buffer_handle_t pHandle)
 
 	dump_buffer_free(hnd);
 
-	free_exynos_ion_handles(hnd);
-	mali_gralloc_ion_free(hnd);
-	gralloc_shared_memory_free(hnd);
-
-	delete hnd;
-
-	return 0;
+	return mali_gralloc_ion_free(hnd);
 }
 
 static int mali_gralloc_buffer_free_internal(buffer_handle_t *pHandle, uint32_t num_hnds)

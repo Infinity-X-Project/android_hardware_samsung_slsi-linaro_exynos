@@ -110,11 +110,17 @@ static void push_descriptor_string(hidl_vec<uint8_t> *vec, size_t *pos, const st
 	*pos += strlen(str.c_str()) + 1;
 }
 
-static std::string pop_descriptor_string(const hidl_vec<uint8_t> &vec, size_t *pos)
+static bool pop_descriptor_string(const hidl_vec<uint8_t> &vec, size_t *pos, std::string *str)
 {
-	std::string str(reinterpret_cast<const char *>(vec.data() + *pos));
-	*pos += str.size() + 1;
-	return str;
+	if (*pos >= vec.size())
+		return false;
+	const char *begin = reinterpret_cast<const char *>(vec.data() + *pos);
+	const char *end = static_cast<const char *>(memchr(begin, '\0', vec.size() - *pos));
+	if (!end)
+		return false;
+	str->assign(begin, end - begin);
+	*pos += str->size() + 1;
+	return true;
 }
 
 template <typename vecT, typename BufferDescriptorInfoT>
@@ -176,9 +182,7 @@ static bool grallocDecodeBufferDescriptor(const hidl_vec<vecT> &androidDescripto
 	grallocDescriptor.format_type = MALI_GRALLOC_FORMAT_TYPE_USAGE;
 	grallocDescriptor.signature = sizeof(buffer_descriptor_t);
 	grallocDescriptor.reserved_size = pop_descriptor_uint64(androidDescriptor, &pos);
-	grallocDescriptor.name = pop_descriptor_string(androidDescriptor, &pos);
-
-	return true;
+	return pop_descriptor_string(androidDescriptor, &pos, &grallocDescriptor.name);
 }
 
 } // namespace common

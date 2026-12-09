@@ -103,7 +103,8 @@ int mali_gralloc_buffer_allocate(const gralloc_buffer_descriptor_t *descriptors,
 
 int mali_gralloc_buffer_free(buffer_handle_t pHandle);
 
-void init_afbc(uint8_t *buf, uint64_t internal_format, const bool is_multi_plane, int w, int h);
+int init_afbc(uint8_t *buf, uint64_t available, uint64_t internal_format,
+              const bool is_multi_plane, int w, int h);
 
 uint32_t lcm(uint32_t a, uint32_t b);
 

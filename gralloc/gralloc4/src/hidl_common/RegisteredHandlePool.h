@@ -36,7 +36,8 @@ public:
 
 	/* Retrieves and removes the buffer handle from internal list */
 	native_handle_t* remove(void* buffer,
-	                       const std::function<bool(buffer_handle_t)> &canRemove);
+	                       const std::function<bool(buffer_handle_t)> &prepare,
+	                       const std::function<bool(buffer_handle_t)> &release);
 
 	/* Retrieves the buffer handle from internal list */
 	using Lease = std::shared_ptr<const native_handle_t>;
@@ -47,7 +48,11 @@ public:
 
 private:
 	std::mutex mutex;
-	std::unordered_map<buffer_handle_t, Lease> bufPool;
+	struct Entry {
+		Lease lease;
+		bool retiring = false;
+	};
+	std::unordered_map<buffer_handle_t, Entry> bufPool;
 };
 
 #endif /* GRALLOC_COMMON_REGISTERED_HANDLE_POOL_H */
